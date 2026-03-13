@@ -5,7 +5,7 @@ def analyze_dna_sequence(sequence):
     Analyze a DNA sequence and extract statistics.
     
     Args:
-        sequence: A string containing the DNA sequence
+        sequence: A string containing the DNA sequence.
     
     Returns:
         A dictionary with analysis results
