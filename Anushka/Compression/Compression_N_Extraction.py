@@ -44,8 +44,8 @@ def process_fasta(infile: Path, outfile: Path) -> None:
 				w.write(f"#{st},{en}\n")
 
 			filtered = ''.join(c.upper() for c in seq if normal_base(c))
-			for j in range(0, len(filtered), 60):
-				w.write(filtered[j:j+60] + '\n')
+			for j in range(0, len(filtered), 80):
+				w.write(filtered[j:j+80] + '\n')
 
 		for line in f:
 			if line.startswith('>'):
