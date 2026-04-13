@@ -18,22 +18,23 @@ def process_fasta_decompress(infile: Path, outfile: Path) -> None:
 				w.write(line + '\n')
 				i += 1
 
-				# Collect N-location annotations and sequence lines
-				n_locations = []
+				# Collect ambiguous base annotations and sequence lines
+				annotations = []
 				seq_lines = []
 
 				while i < len(lines):
 					line = lines[i].rstrip('\n')
 
-					# Check if this is an N-location annotation
+					# Check if this is an ambiguous base annotation
 					if line.startswith('#'):
-						# Parse format: #start,length
+						# Parse format: #char,start,length
 						parts = line[1:].strip().split(',')
-						if len(parts) == 2:
+						if len(parts) == 3:
+							char = parts[0].strip()
 							try:
-								start = int(parts[0].strip())
-								length = int(parts[1].strip())
-								n_locations.append((start, length))
+								start = int(parts[1].strip())
+								length = int(parts[2].strip())
+								annotations.append((char, start, length))
 							except ValueError:
 								pass
 						i += 1
@@ -45,27 +46,23 @@ def process_fasta_decompress(infile: Path, outfile: Path) -> None:
 						seq_lines.append(line)
 						i += 1
 
-				# Reconstruct original sequence with N-blocks using merge approach
-				print(f"\nHEADER: {lines[i-len(seq_lines)-len(n_locations)-1].strip() if seq_lines or n_locations else line}")
-				print(f"N locations: {n_locations}")
-				print(f"Cleaned sequence length: {len(''.join(seq_lines))}")
-				print(f"Sum of N lengths: {sum(length for _, length in n_locations)}")
-
+				# Reconstruct original sequence with ambiguous blocks using merge approach
 				cleaned_seq = ''.join(seq_lines)
 				reconstructed = []
 				seq_idx = 0
-				n_idx = 0
-				orig_len = len(cleaned_seq) + sum(length for _, length in n_locations)
-				n_locations_sorted = sorted(n_locations)
+				ann_idx = 0
+				orig_len = len(cleaned_seq) + sum(length for _, _, length in annotations)
+				annotations_sorted = sorted(annotations, key=lambda x: x[1])
 
 				pos = 0
 				error = False
 				while pos < orig_len:
-					if n_idx < len(n_locations_sorted) and pos == n_locations_sorted[n_idx][0]:
-						# Insert N-block
-						reconstructed.extend(['N'] * n_locations_sorted[n_idx][1])
-						pos += n_locations_sorted[n_idx][1]
-						n_idx += 1
+					if ann_idx < len(annotations_sorted) and pos == annotations_sorted[ann_idx][1]:
+						# Insert ambiguous block
+						char, _, length = annotations_sorted[ann_idx]
+						reconstructed.extend([char] * length)
+						pos += length
+						ann_idx += 1
 					else:
 						if seq_idx >= len(cleaned_seq):
 							print(f"FIRST MISMATCH at position {pos} for header: {line}")
@@ -74,8 +71,8 @@ def process_fasta_decompress(infile: Path, outfile: Path) -> None:
 						reconstructed.append(cleaned_seq[seq_idx])
 						seq_idx += 1
 						pos += 1
-				if not error and (seq_idx != len(cleaned_seq) or n_idx != len(n_locations_sorted)):
-					print(f"Warning: Not all sequence or N annotations consumed. seq_idx={seq_idx}, cleaned_seq={len(cleaned_seq)}, n_idx={n_idx}, n_blocks={len(n_locations_sorted)}")
+				if not error and (seq_idx != len(cleaned_seq) or ann_idx != len(annotations_sorted)):
+					print(f"Warning: Not all sequence or ambiguous annotations consumed. seq_idx={seq_idx}, cleaned_seq={len(cleaned_seq)}, ann_idx={ann_idx}, n_blocks={len(annotations_sorted)}")
 				# Join and write as 80-char lines
 				full_seq = ''.join(reconstructed)
 				for j in range(0, len(full_seq), 80):

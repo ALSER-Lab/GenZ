@@ -9,9 +9,9 @@ def normal_base(c: str) -> bool:
 	return c in 'ACGTacgt'
 
 
-def is_n(c: str) -> bool:
-	"""Return True if character is an ambiguous N base."""
-	return c in 'Nn'
+def is_ambiguous(c: str) -> bool:
+    """Return True if character is an ambiguous base to annotate (N, M, K, R, Y, S, W, B, D, H, V)."""
+    return c.upper() in 'NMKRYSWBDHV'
 
 
 def process_fasta(infile: Path, outfile: Path) -> None:
@@ -24,24 +24,25 @@ def process_fasta(infile: Path, outfile: Path) -> None:
 			if header is None:
 				return
 			seq = ''.join(s.strip() for s in seq_parts)
-			n_locations = []
+			annotations = []
 			i = 0
 			while i < len(seq):
-				if is_n(seq[i]):
+				if is_ambiguous(seq[i]):
+					char = seq[i].upper()
 					start = i
-					while i < len(seq) and is_n(seq[i]):
+					while i < len(seq) and seq[i].upper() == char:
 						i += 1
 					end = i
 					length = end - start
-					n_locations.append((start, length))
+					annotations.append((char, start, length))
 				else:
 					i += 1
 
 			w.write(header)
 			if not header.endswith('\n'):
 				w.write('\n')
-			for st, en in n_locations:
-				w.write(f"#{st},{en}\n")
+			for char, st, ln in annotations:
+				w.write(f"#{char},{st},{ln}\n")
 
 			filtered = ''.join(c.upper() for c in seq if normal_base(c))
 			for j in range(0, len(filtered), 80):
