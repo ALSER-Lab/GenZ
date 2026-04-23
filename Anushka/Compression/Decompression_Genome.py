@@ -4,6 +4,82 @@
 
 from pathlib import Path
 
+def process_fasta_decompress_N(infile: Path, outfile: Path) -> None:
+	"""Read annotated FASTA, inject N-blocks at marked locations, write reconstructed genome."""
+	with infile.open('r') as f, outfile.open('w') as w:
+		lines = f.readlines()
+		i = 0
+
+		while i < len(lines):
+			line = lines[i].rstrip('\n')
+
+			# Check if this is a header line
+			if line.startswith('>'):
+				w.write(line + '\n')
+				i += 1
+
+				# Collect ambiguous base annotations and sequence lines
+				annotations = []
+				seq_lines = []
+
+				while i < len(lines):
+					line = lines[i].rstrip('\n')
+
+					# Check if this is an ambiguous base annotation
+					if line.startswith('#'):
+						# Parse format: #char,start,length
+						parts = line[1:].strip().split(',')
+						if len(parts) == 3:
+							char = parts[0].strip()
+							try:
+								start = int(parts[1].strip())
+								length = int(parts[2].strip())
+								annotations.append((char, start, length))
+							except ValueError:
+								pass
+						i += 1
+					elif line.startswith('>'):
+						# Next header found, break and process accumulated data
+						break
+					else:
+						# This is a sequence line
+						seq_lines.append(line)
+						i += 1
+
+				# Reconstruct original sequence with ambiguous blocks using merge approach
+				cleaned_seq = ''.join(seq_lines)
+				reconstructed = []
+				seq_idx = 0
+				ann_idx = 0
+				orig_len = len(cleaned_seq) + sum(length for _, _, length in annotations)
+				annotations_sorted = sorted(annotations, key=lambda x: x[1])
+
+				pos = 0
+				error = False
+				while pos < orig_len:
+					if ann_idx < len(annotations_sorted) and pos == annotations_sorted[ann_idx][1]:
+						# Insert ambiguous block
+						char, _, length = annotations_sorted[ann_idx]
+						reconstructed.extend([char] * length)
+						pos += length
+						ann_idx += 1
+					else:
+						if seq_idx >= len(cleaned_seq):
+							print(f"FIRST MISMATCH at position {pos} for header: {line}")
+							error = True
+							break
+						reconstructed.append(cleaned_seq[seq_idx])
+						seq_idx += 1
+						pos += 1
+				if not error and (seq_idx != len(cleaned_seq) or ann_idx != len(annotations_sorted)):
+					print(f"Warning: Not all sequence or ambiguous annotations consumed. seq_idx={seq_idx}, cleaned_seq={len(cleaned_seq)}, ann_idx={ann_idx}, n_blocks={len(annotations_sorted)}")
+				# Join and write as 80-char lines
+				full_seq = ''.join(reconstructed)
+				for j in range(0, len(full_seq), 80):
+					w.write(full_seq[j:j+80] + '\n')
+			else:
+				i += 1                        
+
 def create_reverse_hashtable():
     """Create reverse hashtable mapping byte values to 4-letter combinations."""
     bases = ['A', 'C', 'G', 'T']
@@ -20,142 +96,60 @@ def create_reverse_hashtable():
     return reverse_hashtable
 
 
-def decompress_fasta(infile: Path, outfile: Path, reverse_hashtable):
-    """Read compressed FASTA, decompress to original sequence."""
+def decompress_fasta(infile: Path, outfile: Path, reverse_hashtable, line_length=80):
+    """Decompress FASTA: use STAR and DONE as markers instead of ZX and ZY."""
     with infile.open('rb') as f, outfile.open('w') as w:
-        data = f.read()
-        i = 0
-        start_marker = b'ZX\n'
-        end_marker = b'ZY\n'
-        first_block = True
-        while i < len(data):
-            # Accumulate text until START
-            text_start = i
-            while i < len(data) - len(start_marker):
-                if data[i:i+len(start_marker)] == start_marker:
-                    break
-                i += 1
-            # Write accumulated text
-            try:
-                text = data[text_start:i].decode('utf-8')
-            except UnicodeDecodeError:
-                text = data[text_start:i].decode('utf-8', 'replace')
-            if not first_block:
-                w.write('\n')
-            else:
-                first_block = False
-            w.write(text)
-
-            if i >= len(data) - len(start_marker):
-                break
-            # Skip START
-            i += len(start_marker)
-            # Decompress until END
-            seq_block = []
-            while i < len(data) - len(end_marker):
-                if data[i:i+len(end_marker)] == end_marker:
-                    i += len(end_marker)
-                    break
-                byte = data[i]
-                if byte in reverse_hashtable:
-                    seq_block.append(reverse_hashtable[byte])
-                i += 1
-            # After ZY, read the padding count (as a line)
-            pad_start = i
-            while i < len(data) and data[i:i+1] != b'\n':
-                i += 1
-            pad_bytes = data[pad_start:i]
-            try:
-                pad = int(pad_bytes.decode('utf-8')) if pad_bytes else 0
-            except Exception:
-                pad = 0
-            i += 1  # skip the newline
-            # Join and remove padding
-            seq_str = ''.join(seq_block)
+        def decode_bytes(byte_part, pad=0):
+            seq = ''
+            for b in byte_part:
+                seq += reverse_hashtable.get(b, '')
             if pad > 0:
-                seq_str = seq_str[:-pad]
-            w.write(seq_str)
+                seq = seq[:-pad]
+            return seq
 
-
-def process_fasta_N(infile: Path, outfile: Path) -> None:
-	"""Read annotated FASTA, inject N-blocks at marked locations, write reconstructed genome."""
-	with infile.open('r') as f, outfile.open('w') as w:
-		lines = f.readlines()
-		i = 0
-
-		while i < len(lines):
-			line = lines[i].rstrip('\n')
-
-			# Check if this is a header line
-			if line.startswith('>'):
-				w.write(line + '\n')
-				i += 1
-
-				# Collect N-location annotations and sequence lines
-				n_locations = []
-				seq_lines = []
-
-				while i < len(lines):
-					line = lines[i].rstrip('\n')
-
-					# Check if this is an N-location annotation
-					if line.startswith('#'):
-						# Parse format: #start,length
-						parts = line[1:].strip().split(',')
-						if len(parts) == 2:
-							try:
-								start = int(parts[0].strip())
-								length = int(parts[1].strip())
-								n_locations.append((start, length))
-							except ValueError:
-								pass
-						i += 1
-					elif line.startswith('>'):
-						# Next header found, break and process accumulated data
-						break
-					else:
-						# This is a sequence line
-						seq_lines.append(line)
-						i += 1
-
-				# Reconstruct original sequence with N-blocks using merge approach
-				print(f"\nHEADER: {lines[i-len(seq_lines)-len(n_locations)-1].strip() if seq_lines or n_locations else line}")
-				print(f"N locations: {n_locations}")
-				print(f"Cleaned sequence length: {len(''.join(seq_lines))}")
-				print(f"Sum of N lengths: {sum(length for _, length in n_locations)}")
-
-				cleaned_seq = ''.join(seq_lines)
-				reconstructed = []
-				seq_idx = 0
-				n_idx = 0
-				orig_len = len(cleaned_seq) + sum(length for _, length in n_locations)
-				n_locations_sorted = sorted(n_locations)
-
-				pos = 0
-				error = False
-				while pos < orig_len:
-					if n_idx < len(n_locations_sorted) and pos == n_locations_sorted[n_idx][0]:
-						# Insert N-block
-						reconstructed.extend(['N'] * n_locations_sorted[n_idx][1])
-						pos += n_locations_sorted[n_idx][1]
-						n_idx += 1
-					else:
-						if seq_idx >= len(cleaned_seq):
-							print(f"FIRST MISMATCH at position {pos} for header: {line}")
-							error = True
-							break
-						reconstructed.append(cleaned_seq[seq_idx])
-						seq_idx += 1
-						pos += 1
-				if not error and (seq_idx != len(cleaned_seq) or n_idx != len(n_locations_sorted)):
-					print(f"Warning: Not all sequence or N annotations consumed. seq_idx={seq_idx}, cleaned_seq={len(cleaned_seq)}, n_idx={n_idx}, n_blocks={len(n_locations_sorted)}")
-				# Join and write as 80-char lines
-				full_seq = ''.join(reconstructed)
-				for j in range(0, len(full_seq), 80):
-					w.write(full_seq[j:j+80] + '\n')
-			else:
-				i += 1
-                        
+        while True:
+            line = f.readline()
+            if not line:
+                break
+            # Header
+            if line.startswith(b'>NC_') or line.startswith(b'>NT_') or line.startswith(b'>NW_'):
+                w.write(line.decode('utf-8').rstrip('\n') + '\n')
+                # Write annotation lines immediately after header
+                while True:
+                    pos = f.tell()
+                    ann_line = f.readline()
+                    if not ann_line or not ann_line.startswith(b'#'):
+                        if ann_line:
+                            f.seek(pos)
+                        break
+                    w.write(ann_line.decode('utf-8').rstrip('\n') + '\n')
+                continue
+            # Sequence block start
+            star_idx = line.find(b'STAR')
+            if star_idx != -1:
+                seq_bytes = bytearray()
+                seq_bytes += line[star_idx+4:]
+                done_idx = seq_bytes.find(b'DONE')
+                while done_idx == -1:
+                    next_line = f.readline()
+                    if not next_line:
+                        break
+                    seq_bytes += next_line
+                    done_idx = seq_bytes.find(b'DONE')
+                if done_idx != -1:
+                    seq_block = seq_bytes[:done_idx]
+                    after_done = seq_bytes[done_idx+4:]
+                    pad = 0
+                    if b'PAD=' in after_done:
+                        try:
+                            pad_str = after_done.split(b'PAD=')[1].strip().decode('utf-8')
+                            pad = int(pad_str)
+                        except Exception:
+                            pad = 0
+                    # Decode this block and write as a single line
+                    seq = decode_bytes(seq_block, pad)
+                    w.write(seq + '\n')
+                continue
 
 def main():
     import argparse
@@ -174,7 +168,7 @@ def main():
     decompress_fasta(infile, tempfile, reverse_hashtable)
     print(f'Wrote {tempfile}')
     
-    process_fasta_N(tempfile, outfile)
+    process_fasta_decompress_N(tempfile, outfile)
     print(f'Wrote {outfile}')
 
 if __name__ == '__main__':

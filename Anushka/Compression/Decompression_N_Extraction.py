@@ -85,7 +85,7 @@ def main():
 	import argparse
 
 	parser = argparse.ArgumentParser(description='Decompress FASTA with N-blocks restored.')
-	parser.add_argument('input', nargs='?', default='GCF_000001405.40_GRCh38.p14_genomic_File1.fna', help='Input annotated FASTA file')
+	parser.add_argument('input', nargs='?', default='Regen_Genome_File1.fna', help='Input annotated FASTA file')
 	parser.add_argument('output', nargs='?', default='Regen_Genome.fna', help='Output reconstructed genome file')
 	args = parser.parse_args()
 

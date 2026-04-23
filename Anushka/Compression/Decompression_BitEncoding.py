@@ -20,69 +20,68 @@ def create_reverse_hashtable():
     return reverse_hashtable
 
 
-def decompress_fasta(infile: Path, outfile: Path, reverse_hashtable):
-    """Read compressed FASTA, decompress to original sequence."""
+def decompress_fasta(infile: Path, outfile: Path, reverse_hashtable, line_length=80):
+    """Decompress FASTA: use STAR and DONE as markers instead of ZX and ZY."""
     with infile.open('rb') as f, outfile.open('w') as w:
-        data = f.read()
-        i = 0
-        start_marker = b'ZX\n'
-        end_marker = b'ZY\n'
-        first_block = True
-        while i < len(data):
-            # Accumulate text until START
-            text_start = i
-            while i < len(data) - len(start_marker):
-                if data[i:i+len(start_marker)] == start_marker:
-                    break
-                i += 1
-            # Write accumulated text
-            try:
-                text = data[text_start:i].decode('utf-8')
-            except UnicodeDecodeError:
-                text = data[text_start:i].decode('utf-8', 'replace')
-            if not first_block:
-                w.write('\n')
-            else:
-                first_block = False
-            w.write(text)
-
-            if i >= len(data) - len(start_marker):
-                break
-            # Skip START
-            i += len(start_marker)
-            # Decompress until END
-            seq_block = []
-            while i < len(data) - len(end_marker):
-                if data[i:i+len(end_marker)] == end_marker:
-                    i += len(end_marker)
-                    break
-                byte = data[i]
-                if byte in reverse_hashtable:
-                    seq_block.append(reverse_hashtable[byte])
-                i += 1
-            # After ZY, read the padding count (as a line)
-            pad_start = i
-            while i < len(data) and data[i:i+1] != b'\n':
-                i += 1
-            pad_bytes = data[pad_start:i]
-            try:
-                pad = int(pad_bytes.decode('utf-8')) if pad_bytes else 0
-            except Exception:
-                pad = 0
-            i += 1  # skip the newline
-            # Join and remove padding
-            seq_str = ''.join(seq_block)
+        def decode_bytes(byte_part, pad=0):
+            seq = ''
+            for b in byte_part:
+                seq += reverse_hashtable.get(b, '')
             if pad > 0:
-                seq_str = seq_str[:-pad]
-            w.write(seq_str)
+                seq = seq[:-pad]
+            return seq
+
+        while True:
+            line = f.readline()
+            if not line:
+                break
+            # Header
+            if line.startswith(b'>NC_') or line.startswith(b'>NT_') or line.startswith(b'>NW_'):
+                w.write(line.decode('utf-8').rstrip('\n') + '\n')
+                # Write annotation lines immediately after header
+                while True:
+                    pos = f.tell()
+                    ann_line = f.readline()
+                    if not ann_line or not ann_line.startswith(b'#'):
+                        if ann_line:
+                            f.seek(pos)
+                        break
+                    w.write(ann_line.decode('utf-8').rstrip('\n') + '\n')
+                continue
+            # Sequence block start
+            star_idx = line.find(b'STAR')
+            if star_idx != -1:
+                seq_bytes = bytearray()
+                seq_bytes += line[star_idx+4:]
+                done_idx = seq_bytes.find(b'DONE')
+                while done_idx == -1:
+                    next_line = f.readline()
+                    if not next_line:
+                        break
+                    seq_bytes += next_line
+                    done_idx = seq_bytes.find(b'DONE')
+                if done_idx != -1:
+                    seq_block = seq_bytes[:done_idx]
+                    after_done = seq_bytes[done_idx+4:]
+                    pad = 0
+                    if b'PAD=' in after_done:
+                        try:
+                            pad_str = after_done.split(b'PAD=')[1].strip().decode('utf-8')
+                            pad = int(pad_str)
+                        except Exception:
+                            pad = 0
+                    # Decode this block and write as a single line
+                    seq = decode_bytes(seq_block, pad)
+                    w.write(seq + '\n')
+                continue
 
 
 def main():
     import argparse
 
     parser = argparse.ArgumentParser(description='Decompress FASTA from 2-bit encoding.')
-    parser.add_argument('input', nargs='?', default='GCF_000001405.40_GRCh38.p14_genomic_File2.fna', help='Input compressed file')
-    parser.add_argument('output', nargs='?', default='Regen_Genome_File1.fna', help='Output decompressed FASTA file')
+    parser.add_argument('input', nargs='?', default='/Users/anushkavenkatdas/Documents/GitHub/FASTA/Anushka/Compression/GCF_000001405.40_GRCh38.p14_genomic_File2.fna', help='Input compressed file')
+    parser.add_argument('output', nargs='?', default='/Users/anushkavenkatdas/Documents/GitHub/FASTA/Anushka/Compression/Regen_Genome_File1.fna', help='Output decompressed FASTA file')
     args = parser.parse_args()
 
     infile = Path(args.input)
