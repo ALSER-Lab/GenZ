@@ -1,0 +1,2 @@
+python3 Compression_Genome_NoMarkers.py
+
