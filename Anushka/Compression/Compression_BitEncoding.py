@@ -55,26 +55,20 @@ def write_encoded_lines(outfile, encoded_lines, pad_values, line_length=80):
         outfile.write(b'\n')
 
 
-def compress_fasta(infile: Path, outfile: Path, hashtable, line_length=80):
-    """Compress FASTA: buffer sequence regions, write 80-base blocks, flush short block only at end of region."""
+def compress_fasta(infile: Path, outfile: Path, hashtable):
+    """Compress FASTA: treat each sequence as one block, remove all markers and newlines, write PAD and LEN at the beginning of each sequence block."""
     with infile.open('r') as f, outfile.open('wb') as w:
         buffer = ''
         for line in f:
             line = line.rstrip('\n')
             if line.startswith('>') or line.startswith('#'):
-                # Only flush buffer if not empty
                 if buffer:
-                    # Write all full 80-base blocks
-                    for i in range(0, len(buffer) - (len(buffer) % line_length), line_length):
-                        block = buffer[i:i+line_length]
-                        encoded_lines, pad_values = encode_sequence(block, hashtable, line_length)
-                        write_encoded_lines(w, encoded_lines, pad_values, line_length)
-                    # Write the last (possibly short) block
-                    remainder = len(buffer) % line_length
-                    if remainder:
-                        block = buffer[-remainder:]
-                        encoded_lines, pad_values = encode_sequence(block, hashtable, line_length)
-                        write_encoded_lines(w, encoded_lines, pad_values, line_length)
+                    encoded, pad = encode_sequence(buffer, hashtable)
+                    seq_len = len(buffer.replace('\n', '').replace(' ', ''))
+                    # Write PAD and LEN tags at the beginning of the block
+                    w.write(f'PAD={pad} LEN={seq_len}\n'.encode('utf-8'))
+                    w.write(encoded)
+                    w.write(b'\n')
                     buffer = ''
                 w.write((line + '\n').encode('utf-8'))
             elif line.strip() == '':
@@ -83,15 +77,11 @@ def compress_fasta(infile: Path, outfile: Path, hashtable, line_length=80):
                 buffer += line
         # Flush any remaining buffer at EOF
         if buffer:
-            for i in range(0, len(buffer) - (len(buffer) % line_length), line_length):
-                block = buffer[i:i+line_length]
-                encoded_lines, pad_values = encode_sequence(block, hashtable, line_length)
-                write_encoded_lines(w, encoded_lines, pad_values, line_length)
-            remainder = len(buffer) % line_length
-            if remainder:
-                block = buffer[-remainder:]
-                encoded_lines, pad_values = encode_sequence(block, hashtable, line_length)
-                write_encoded_lines(w, encoded_lines, pad_values, line_length)
+            encoded, pad = encode_sequence(buffer, hashtable)
+            seq_len = len(buffer.replace('\n', '').replace(' ', ''))
+            w.write(f'PAD={pad} LEN={seq_len}\n'.encode('utf-8'))
+            w.write(encoded)
+            w.write(b'\n')
 
 
 def main():

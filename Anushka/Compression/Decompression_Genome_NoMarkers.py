@@ -97,36 +97,13 @@ def create_reverse_hashtable():
 
 
 def decompress_fasta(infile: Path, outfile: Path, reverse_hashtable, line_length=80):
-    """Decompress FASTA: header, annotation(s), PAD, then binary block. Decode, trim padding, output 80-char lines."""
+    """Decompress FASTA: header, annotation(s), PAD and LEN, then binary block. Use only '>' as header and LEN to determine sequence length."""
     with infile.open('rb') as f, outfile.open('w') as w:
         def decode_bytes(byte_part):
             seq = ''
             for b in byte_part:
                 seq += reverse_hashtable.get(b, '')
             return seq
-
-        def read_until_header(f):
-            header_patterns = [b'>NC_', b'>NT_', b'>NW_']
-            buf = bytearray()
-            while True:
-                b = f.read(1)
-                if not b:
-                    break
-                buf.append(b[0])
-                # Check for header pattern at the end of buffer
-                for pat in header_patterns:
-                    if buf[-len(pat):] == pat:
-                        # Remove header from buffer, seek back
-                        buf = buf[:-len(pat)]
-                        f.seek(-len(pat), 1)
-                        # If the last byte before the header is a newline, remove it
-                        if buf and buf[-1] == 0x0A:
-                            buf = buf[:-1]
-                        return buf
-            # If the last byte is a newline at EOF, remove it
-            if buf and buf[-1] == 0x0A:
-                buf = buf[:-1]
-            return buf
 
         while True:
             line = f.readline()
@@ -149,22 +126,49 @@ def decompress_fasta(infile: Path, outfile: Path, reverse_hashtable, line_length
                         break
                 for ann in ann_lines:
                     w.write(ann + '\n')
-                # After header/annotations, expect PAD line
-                pad_line = f.readline()
-                if not pad_line or not pad_line.startswith(b'PAD='):
+                # After header/annotations, expect PAD and LEN line
+                pad_len_line = f.readline()
+                if not pad_len_line or not pad_len_line.startswith(b'PAD='):
                     break
+                pad = 0
+                seq_len = None
                 try:
-                    pad = int(pad_line[4:].strip())
+                    # Example: PAD=2 LEN=12345\n
+                    pad_len_str = pad_len_line.decode('utf-8').strip()
+                    pad_part, len_part = pad_len_str.split()
+                    pad = int(pad_part.split('=')[1])
+                    seq_len = int(len_part.split('=')[1])
                 except Exception:
                     pad = 0
-                # Read all bytes until next header pattern or EOF
-                seq_bytes = read_until_header(f)
-                # Decode, trim padding, and write in 80-char lines
-                seq = decode_bytes(seq_bytes)
-                if pad > 0:
-                    seq = seq[:-(pad)]
-                for i in range(0, len(seq), 80):
-                    w.write(seq[i:i+80] + '\n')
+                    seq_len = None
+                # Read exactly the number of bytes needed to decode seq_len bases
+                # Each byte encodes 4 bases
+                if seq_len is not None:
+                    num_bytes = (seq_len + 3) // 4
+                    seq_bytes = f.read(num_bytes)
+                    # Remove trailing newline if present
+                    if seq_bytes and seq_bytes[-1] == 0x0A:
+                        seq_bytes = seq_bytes[:-1]
+                    seq = decode_bytes(seq_bytes)
+                    seq = seq[:seq_len]
+                    for i in range(0, len(seq), 80):
+                        w.write(seq[i:i+80] + '\n')
+                else:
+                    # Fallback: read until next header if LEN is missing
+                    seq_bytes = bytearray()
+                    while True:
+                        pos = f.tell()
+                        next_line = f.readline()
+                        if not next_line or next_line.startswith(b'>'):
+                            if next_line:
+                                f.seek(pos)
+                            break
+                        seq_bytes += next_line.rstrip(b'\n')
+                    seq = decode_bytes(seq_bytes)
+                    if pad > 0:
+                        seq = seq[:-(pad)]
+                    for i in range(0, len(seq), 80):
+                        w.write(seq[i:i+80] + '\n')
 
 def main():
     import argparse

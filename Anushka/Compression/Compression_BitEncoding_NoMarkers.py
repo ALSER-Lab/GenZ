@@ -35,7 +35,7 @@ def create_hashtable():
 
 
 def compress_fasta(infile: Path, outfile: Path, hashtable):
-    """Compress FASTA: treat each sequence as one block, remove all markers and newlines, write PAD at the beginning as modulus 4 of sequence length."""
+    """Compress FASTA: treat each sequence as one block, remove all markers and newlines, write PAD and LEN at the beginning of each sequence block."""
     with infile.open('r') as f, outfile.open('wb') as w:
         buffer = ''
         for line in f:
@@ -43,8 +43,9 @@ def compress_fasta(infile: Path, outfile: Path, hashtable):
             if line.startswith('>') or line.startswith('#'):
                 if buffer:
                     encoded, pad = encode_sequence(buffer, hashtable)
-                    # Write PAD tag at the beginning of the block
-                    w.write(f'PAD={pad}\n'.encode('utf-8'))
+                    seq_len = len(buffer.replace('\n', '').replace(' ', ''))
+                    # Write PAD and LEN tags at the beginning of the block
+                    w.write(f'PAD={pad} LEN={seq_len}\n'.encode('utf-8'))
                     w.write(encoded)
                     w.write(b'\n')
                     buffer = ''
@@ -56,7 +57,8 @@ def compress_fasta(infile: Path, outfile: Path, hashtable):
         # Flush any remaining buffer at EOF
         if buffer:
             encoded, pad = encode_sequence(buffer, hashtable)
-            w.write(f'PAD={pad}\n'.encode('utf-8'))
+            seq_len = len(buffer.replace('\n', '').replace(' ', ''))
+            w.write(f'PAD={pad} LEN={seq_len}\n'.encode('utf-8'))
             w.write(encoded)
             w.write(b'\n')
 
