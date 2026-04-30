@@ -96,9 +96,6 @@ def create_hashtable():
     return hashtable
 
 
-
-
-
 def compress_fasta(infile: Path, outfile: Path, hashtable):
     """Compress FASTA: treat each sequence as one block, remove all markers and newlines, write PAD and LEN at the beginning of each sequence block."""
     with infile.open('r') as f, outfile.open('wb') as w:
