@@ -9,6 +9,7 @@
 #define LINE_BUF 1024
 // Initial sequence buffer size, will grow as needed
 #define SEQ_BUF_INIT 1000000
+#define THREAD_BATCH 25
 
 // Check if base is unambiguous
 int normal_base(char c) {
@@ -75,9 +76,9 @@ int main(int argc, char *argv[]) {
     if (!fin || !fout) { fprintf(stderr, "File open error\n"); return 1; }
 
     // Prepare for batching chromosomes
-    // We will read up to 10 chromosomes at a time, process them in parallel, and write outputs in order
-    struct ChromosomeTask chroms[10];
-    pthread_t threads[10];
+    // We will read up to 25 chromosomes at a time, process them in parallel, and write outputs in order
+    struct ChromosomeTask chroms[THREAD_BATCH];
+    pthread_t threads[THREAD_BATCH];
     int chrom_count = 0;
     char line[LINE_BUF];
     char *header = NULL;
@@ -96,7 +97,7 @@ int main(int argc, char *argv[]) {
                 chroms[chrom_count].output_len = 0;
                 chrom_count++;
                 // If batch full, process
-                if (chrom_count == 10) {
+                if (chrom_count == THREAD_BATCH) {
                     for (int i = 0; i < chrom_count; ++i)
                         pthread_create(&threads[i], NULL, process_chromosome, &chroms[i]);
                     for (int i = 0; i < chrom_count; ++i)

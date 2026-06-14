@@ -7,7 +7,7 @@
 
 #define LINE_BUF 1024
 #define ANN_BUF_INIT 32
-#define THREAD_BATCH 10
+#define THREAD_BATCH 25
 
 struct DecompressTask {
     char *header;
