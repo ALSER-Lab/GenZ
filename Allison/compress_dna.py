@@ -1,4 +1,5 @@
 import os
+import struct
 
 # DNA encoding (2 bit)
 BASE = {
@@ -7,6 +8,9 @@ BASE = {
     'G': 2,
     'T': 3
 }
+
+# All IUPAC ambiguous bases to strip and record
+AMBIGUOUS = set("NMRWSYKVHDB")
 
 
 def read_fasta(filename):
@@ -33,24 +37,30 @@ def read_fasta(filename):
     return headers, all_seq_lines
 
 
-def extract_n_regions(seq):
+def extract_ambiguous_regions(seq):
+    """Extract runs of the same ambiguous base (including N).
+    Returns list of (char, start, length) tuples.
+    N is stored as char=None to keep its format (#start or #start,length).
+    Other IUPAC bases use (#CHARstart or #CHARstart,length).
+    """
     regions = []
     i = 0
-
     while i < len(seq):
-        if seq[i] == "N":
+        ch = seq[i]
+        if ch in AMBIGUOUS:
             start = i
-            while i < len(seq) and seq[i] == "N":
+            while i < len(seq) and seq[i] == ch:
                 i += 1
-            regions.append((start, i - start))
+            length = i - start
+            regions.append((None if ch == 'N' else ch, start, length))
         else:
             i += 1
-
     return regions
 
 
-def remove_n(seq):
-    return seq.replace("N", "")
+def remove_ambiguous(seq):
+    """Remove all ambiguous bases, keeping only A, C, G, T."""
+    return "".join(c for c in seq if c not in AMBIGUOUS)
 
 
 def compress_dna(seq):
@@ -74,20 +84,6 @@ def compress_dna(seq):
     return out
 
 
-def escape_latin1(byte_arr):
-    out = bytearray()
-    for b in byte_arr:
-        if b == 0x5C:
-            out += b'\x5c\x5c'
-        elif b == 0x0A:
-            out += b'\x5c\x6e'
-        elif b == 0x0D:
-            out += b'\x5c\x72'
-        else:
-            out.append(b)
-    return out
-
-
 if __name__ == "__main__":
 
     in_file = input("Enter FASTA file name: ").strip()
@@ -102,30 +98,41 @@ if __name__ == "__main__":
 
     with open(out_file, "wb") as f:
 
-        first = True
-
-        for h, seq_lines in zip(headers, all_seq_lines):
+        for i, (h, seq_lines) in enumerate(zip(headers, all_seq_lines)):
             seq_lines = [l.upper() for l in seq_lines]
             full_seq = "".join(seq_lines)
 
-            n_regions = extract_n_regions(full_seq)
-            clean_seq = remove_n(full_seq)
+            line_width = len(seq_lines[0]) if seq_lines else 0
+
+            regions = extract_ambiguous_regions(full_seq)
+            clean_seq = remove_ambiguous(full_seq)
 
             compressed = compress_dna(clean_seq)
-            encoded = escape_latin1(compressed)
 
-            if not first:
+            # Full original header always
+            f.write(f">{h}@{len(clean_seq)}@{line_width}\n".encode("latin1"))
+
+            # Ambiguous region metadata lines:
+            #   N:     #start        or  #start,length
+            #   other: #CHARstart    or  #CHARstart,length
+            for char, start, length in regions:
+                if char is None:
+                    if length == 1:
+                        f.write(f"#{start}\n".encode("latin1"))
+                    else:
+                        f.write(f"#{start},{length}\n".encode("latin1"))
+                else:
+                    if length == 1:
+                        f.write(f"#{char}{start}\n".encode("latin1"))
+                    else:
+                        f.write(f"#{char}{start},{length}\n".encode("latin1"))
+
+            # Length-prefixed binary blob
+            f.write(struct.pack(">I", len(compressed)))
+            f.write(compressed)
+
+            if i < len(headers) - 1:
                 f.write(b"\n")
 
-            f.write(f">{h}\n".encode("latin1"))
-
-            for start, length in n_regions:
-                f.write(f"#{start},{length}\n".encode("latin1"))
-
-            f.write(f"@{len(clean_seq)}\n".encode("latin1"))
-
-            f.write(encoded)
-
-            first = False
-
     print("Output file:", out_file)
+    
