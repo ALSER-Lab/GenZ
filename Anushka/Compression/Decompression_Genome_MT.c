@@ -22,6 +22,8 @@ struct DecompressTask {
     int error;
 };
 
+// Forward declarations
+
 static int read_line_binary_safe(FILE *fin, char *line, size_t line_cap) {
     if (!fin || !line || line_cap < 2) return -1;
     size_t len = 0;

@@ -75,6 +75,7 @@ int main(int argc, char *argv[]) {
     if (!fin || !fout) { fprintf(stderr, "File open error\n"); return 1; }
 
     // Prepare for batching chromosomes
+    // We will read up to 10 chromosomes at a time, process them in parallel, and write outputs in order
     struct ChromosomeTask chroms[10];
     pthread_t threads[10];
     int chrom_count = 0;
