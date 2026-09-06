@@ -3,13 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <limits.h>
 #include <pthread.h>
 #include "chrom_thread.h"
 
 #define LINE_BUF 1024
 // Initial sequence buffer size, will grow as needed
 #define SEQ_BUF_INIT 1000000
-#define THREAD_BATCH 25
 
 // Check if base is unambiguous
 int normal_base(char c) {
@@ -66,19 +66,75 @@ void encode_and_write(FILE *w, char *seq, int seq_len) {
     free(filtered);
 }
 
+static void print_usage(const char *program_name) {
+    fprintf(stderr, "Usage: %s -i <input.fna> -t <thread_count>\n", program_name);
+    fprintf(stderr, "       %s -h\n", program_name);
+}
+
 
 
 int main(int argc, char *argv[]) {
-    char *input = argc > 1 ? argv[1] : "GCF_000001405.40_GRCh38.p14_genomic.fna";
-    char *output = argc > 2 ? argv[2] : "GCF_000001405.40_GRCh38.p14_genomic_MT.fna";
+    char *input = NULL;
+    int thread_batch = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        }
+
+        if (strcmp(argv[i], "-i") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for -i\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            input = argv[++i];
+            continue;
+        }
+
+        if (strcmp(argv[i], "-t") == 0) {
+            char *endptr = NULL;
+            long parsed_threads;
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for -t\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            parsed_threads = strtol(argv[++i], &endptr, 10);
+            if (argv[i][0] == '\0' || (endptr && *endptr != '\0') || parsed_threads <= 0 || parsed_threads > INT_MAX) {
+                fprintf(stderr, "Invalid thread count: %s\n", argv[i]);
+                return 1;
+            }
+            thread_batch = (int)parsed_threads;
+            continue;
+        }
+
+        fprintf(stderr, "Unknown option: %s\n", argv[i]);
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (!input || thread_batch <= 0) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
     FILE *fin = fopen(input, "r");
-    FILE *fout = fopen(output, "wb");
-    if (!fin || !fout) { fprintf(stderr, "File open error\n"); return 1; }
+    FILE *fout = stdout;
+    if (!fin) { fprintf(stderr, "File open error\n"); return 1; }
 
     // Prepare for batching chromosomes
-    // We will read up to 25 chromosomes at a time, process them in parallel, and write outputs in order
-    struct ChromosomeTask chroms[THREAD_BATCH];
-    pthread_t threads[THREAD_BATCH];
+    // We will read up to the requested number of chromosomes at a time, process them in parallel, and write outputs in order
+    struct ChromosomeTask *chroms = malloc((size_t)thread_batch * sizeof(struct ChromosomeTask));
+    pthread_t *threads = malloc((size_t)thread_batch * sizeof(pthread_t));
+    if (!chroms || !threads) {
+        fprintf(stderr, "Memory allocation error\n");
+        free(chroms);
+        free(threads);
+        fclose(fin);
+        return 1;
+    }
     int chrom_count = 0;
     char line[LINE_BUF];
     char *header = NULL;
@@ -97,7 +153,7 @@ int main(int argc, char *argv[]) {
                 chroms[chrom_count].output_len = 0;
                 chrom_count++;
                 // If batch full, process
-                if (chrom_count == THREAD_BATCH) {
+                if (chrom_count == thread_batch) {
                     for (int i = 0; i < chrom_count; ++i)
                         pthread_create(&threads[i], NULL, process_chromosome, &chroms[i]);
                     for (int i = 0; i < chrom_count; ++i)
@@ -114,10 +170,23 @@ int main(int argc, char *argv[]) {
             }
             // Start new chromosome
             header = strdup(strtok(line, "\n"));
-            if (!header) { fprintf(stderr, "Memory allocation error\n"); return 1; }
+            if (!header) {
+                fprintf(stderr, "Memory allocation error\n");
+                free(chroms);
+                free(threads);
+                fclose(fin);
+                return 1;
+            }
             seq_cap = SEQ_BUF_INIT;
             seq = malloc(seq_cap);
-            if (!seq) { free(header); fprintf(stderr, "Memory allocation error\n"); return 1; }
+            if (!seq) {
+                free(header);
+                fprintf(stderr, "Memory allocation error\n");
+                free(chroms);
+                free(threads);
+                fclose(fin);
+                return 1;
+            }
             seq_len = 0;
         } else {
             int llen = strlen(line);
@@ -126,7 +195,14 @@ int main(int argc, char *argv[]) {
                     if (seq_len + 1 >= seq_cap) {
                         seq_cap *= 2;
                         char *tmp = realloc(seq, seq_cap);
-                        if (!tmp) { free(seq); fprintf(stderr, "Memory allocation error\n"); return 1; }
+                        if (!tmp) {
+                            free(seq);
+                            fprintf(stderr, "Memory allocation error\n");
+                            free(chroms);
+                            free(threads);
+                            fclose(fin);
+                            return 1;
+                        }
                         seq = tmp;
                     }
                     seq[seq_len++] = line[i];
@@ -157,6 +233,8 @@ int main(int argc, char *argv[]) {
         }
     }
     fclose(fin);
-    fclose(fout);
+    free(chroms);
+    free(threads);
+    fflush(fout);
     return 0;
 }

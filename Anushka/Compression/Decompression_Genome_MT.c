@@ -7,7 +7,6 @@
 
 #define LINE_BUF 1024
 #define ANN_BUF_INIT 32
-#define THREAD_BATCH 25
 
 struct DecompressTask {
     char *header;
@@ -89,6 +88,11 @@ static int add_annotation(struct DecompressTask *task, const char *line) {
     if (!task->annotations[task->ann_count]) return 0;
     task->ann_count++;
     return 1;
+}
+
+static void print_usage(const char *program_name) {
+    fprintf(stderr, "Usage: %s -i <input.mt> -t <thread_count>\n", program_name);
+    fprintf(stderr, "       %s -h\n", program_name);
 }
 
 static int parse_chromosome_block(FILE *fin, const char *first_header, struct DecompressTask *task) {
@@ -276,18 +280,68 @@ static void *process_chromosome_decompress(void *arg) {
 
 
 int main(int argc, char *argv[]) {
-    const char *input = argc > 1 ? argv[1] : "GCF_000001405.40_GRCh38.p14_genomic_MT.fna";
-    const char *output = argc > 2 ? argv[2] : "Regen_Genome.fna";
+    const char *input = NULL;
+    int thread_batch = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        }
+
+        if (strcmp(argv[i], "-i") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for -i\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            input = argv[++i];
+            continue;
+        }
+
+        if (strcmp(argv[i], "-t") == 0) {
+            char *endptr = NULL;
+            long parsed_threads;
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for -t\n");
+                print_usage(argv[0]);
+                return 1;
+            }
+            parsed_threads = strtol(argv[++i], &endptr, 10);
+            if (argv[i][0] == '\0' || (endptr && *endptr != '\0') || parsed_threads <= 0 || parsed_threads > INT_MAX) {
+                fprintf(stderr, "Invalid thread count: %s\n", argv[i]);
+                return 1;
+            }
+            thread_batch = (int)parsed_threads;
+            continue;
+        }
+
+        fprintf(stderr, "Unknown option: %s\n", argv[i]);
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (!input || thread_batch <= 0) {
+        print_usage(argv[0]);
+        return 1;
+    }
 
     FILE *fin = fopen(input, "rb");
-    FILE *fout = fopen(output, "w");
-    if (!fin || !fout) {
+    FILE *fout = stdout;
+    if (!fin) {
         fprintf(stderr, "File open error\n");
         return 1;
     }
 
-    struct DecompressTask tasks[THREAD_BATCH];
-    pthread_t threads[THREAD_BATCH];
+    struct DecompressTask *tasks = malloc((size_t)thread_batch * sizeof(struct DecompressTask));
+    pthread_t *threads = malloc((size_t)thread_batch * sizeof(pthread_t));
+    if (!tasks || !threads) {
+        fprintf(stderr, "Memory allocation error\n");
+        free(tasks);
+        free(threads);
+        fclose(fin);
+        return 1;
+    }
     int batch_count = 0;
     int had_error = 0;
 
@@ -307,7 +361,7 @@ int main(int argc, char *argv[]) {
         }
         batch_count++;
 
-        if (batch_count == THREAD_BATCH) {
+        if (batch_count == thread_batch) {
             for (int i = 0; i < batch_count; ++i) {
                 pthread_create(&threads[i], NULL, process_chromosome_decompress, &tasks[i]);
             }
@@ -354,7 +408,9 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Decompression error\n");
     }
 
+    free(tasks);
+    free(threads);
     fclose(fin);
-    fclose(fout);
+    fflush(fout);
     return had_error ? 1 : 0;
 }
