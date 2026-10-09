@@ -1,0 +1,7 @@
+﻿Command:              .\Compression_Genome_MT.exe -i GCF_000001405.40_GRCh38.p14_genomic.fna -t 25
+Exit code:            1
+Elapsed (wall clock): 00:00:00.1130995
+Total CPU time:       00:00:00.0156250
+CPU cores available:  8
+Percent of CPU used:  13.8%
+Peak working set:     3.67 MB (sampled every 50ms while running)

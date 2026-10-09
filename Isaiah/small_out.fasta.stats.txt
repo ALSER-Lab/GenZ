@@ -1,0 +1,7 @@
+﻿Command:              .\Decompression_Genome_MT.exe -i small.cmp -t 2
+Exit code:            0
+Elapsed (wall clock): 00:00:00.0452324
+Total CPU time:       00:00:00.0156250
+CPU cores available:  8
+Percent of CPU used:  34.5%
+Peak working set:     0 MB
