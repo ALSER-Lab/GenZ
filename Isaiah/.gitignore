@@ -1,0 +1,9 @@
+*.exe
+*.o
+*.cmp
+*.stats.txt
+small_out.fasta
+CompressedFile
+DecompressedFile
+Compression_Genome_MT
+Decompression_Genome_MT
