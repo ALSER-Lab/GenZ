@@ -92,11 +92,30 @@ static int add_annotation(struct DecompressTask *task, const char *line) {
 }
 
 static void print_usage(const char *program_name) {
-    fprintf(stderr, "Usage: %s -i <input.mt> -t <thread_count> [-o <output_file>]\n", program_name);
-    fprintf(stderr, "       %s -h\n", program_name);
-    fprintf(stderr, "  -o <file>  write the result to <file>. An existing file is never overwritten:\n");
-    fprintf(stderr, "             a name like out_1.ext is used instead. Use -o - for stdout.\n");
-    fprintf(stderr, "             Without -o, the result goes to stdout (redirect it with >).\n");
+    fprintf(stderr, "FASTA Genome Decompressor (Multithreaded)\n\n");
+
+    fprintf(stderr, "Usage:\n");
+    fprintf(stderr, "  %s -i <input.mt> -t <thread_count> [-o <output_file>]\n", program_name);
+    fprintf(stderr, "  %s -h\n", program_name);
+    fprintf(stderr, "  %s --help\n\n", program_name);
+
+    fprintf(stderr, "Required options:\n");
+    fprintf(stderr, "  -i <input.mt>     Path to the compressed input file.\n");
+    fprintf(stderr, "  -t <thread_count> Number of threads to use; must be greater than 0.\n\n");
+
+    fprintf(stderr, "Optional options:\n");
+    fprintf(stderr, "  -o <file>         Write the decompressed FASTA result to the specified file.\n");
+    fprintf(stderr, "                    Existing files are not overwritten; a name such as\n");
+    fprintf(stderr, "                    out_1.ext is used instead if needed.\n");
+    fprintf(stderr, "  -o -              Write the result to standard output.\n");
+    fprintf(stderr, "  -h, --help        Display this help message and exit.\n\n");
+
+    fprintf(stderr, "Examples:\n");
+    fprintf(stderr, "  %s -i genome.mt -t 4 -o restored.fasta\n", program_name);
+    fprintf(stderr, "  %s -i genome.mt -t 4 > restored.fasta\n\n", program_name);
+
+    fprintf(stderr, "If -o is omitted, the decompressed FASTA result is written to standard output.\n");
+    fprintf(stderr, "You can redirect standard output to save the result to a file.\n");
 }
 
 static int parse_chromosome_block(FILE *fin, const char *first_header, struct DecompressTask *task) {
@@ -326,12 +345,13 @@ int main(int argc, char *argv[]) {
     int thread_batch = 0;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-h") == 0) {
-            print_usage(argv[0]);
-            return 0;
+        if (strcmp(argv[i], "-h") == 0 ||
+          strcmp(argv[i], "--help") == 0) {
+          print_usage(argv[0]);
+          return 0;
         }
 
-        if (strcmp(argv[i], "-i") == 0) {
+       if (strcmp(argv[i], "-i") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Missing value for -i\n");
                 print_usage(argv[0]);
