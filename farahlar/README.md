@@ -1,11 +1,3 @@
-# FASTA Compression
-
-Lossless FASTA compressor using 2-bit encoding for standard DNA bases:
-
-`A=00`, `C=01`, `G=10`, `T=11`
-
-Headers and ambiguous bases are preserved as metadata so the original FASTA sequence can be reconstructed.
-
 ## Main versions
 
 ### V14 — Pipeline redesign
