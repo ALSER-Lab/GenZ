@@ -1,0 +1,297 @@
+.TH GENZ 1 "October 2026" "GenZ 1.0.0" "User Commands"
+.SH NAME
+genz \- GenZ, a lossless, multithreaded FASTA/FASTQ compressor with IUPAC support
+.SH SYNOPSIS
+.B genz compress
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz decompress
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz test
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz info
+.RI [ FILE ]
+.br
+.B genz fastq\-encode
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz fastq\-decode
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz fasta\-encode
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz fasta\-decode
+.RI [ options ]
+.RI [ FILE ]
+.br
+.B genz help
+.RI [ COMMAND ]
+.SH DESCRIPTION
+.B genz
+compresses nucleotide FASTA and multi\-FASTA files.
+A, C, G and T are packed at 2 bits per base.
+Lowercase (soft\-masked) stretches, IUPAC ambiguity codes
+(N R Y S W K M B D H V), U, gap characters and any other byte are stored
+as run\-length tables, so decompression reproduces the input
+.B byte for byte,
+including header lines, line width, blank lines and LF or CRLF line endings.
+Blocks that are not nucleotide\-like (for example protein) are stored verbatim.
+.PP
+Input is split into independent blocks of a fixed number of residues,
+regardless of record boundaries.
+A reader thread, a pool of worker threads and an ordered writer thread run
+concurrently, so a single 248 Mbp chromosome and ten million short records
+parallelise equally well and memory use does not depend on record length.
+.SH COMMANDS
+.TP
+.BR compress ", " c
+Compress FASTA or FASTQ to the .genz format (FASTQ is detected from a leading
+@; see
+.BR \-\-fasta ,
+.BR \-\-fastq ).
+For FASTQ, A/C/G/T are packed 4 per byte, N and every other non\-ACGT base is
+removed with its quality score into an exception list, the remaining
+qualities are run\-length encoded and headers are coded field by field
+against the previous header.
+Blocks that are not plain 4\-line LF FASTQ are stored verbatim, so
+compression is always exact.
+.TP
+.BR decompress ", " d ", " x
+Restore the original FASTA file.
+.TP
+.BR test ", " t
+Decode without writing and verify all checksums.
+.TP
+.BR info ", " i
+Print block, record, residue and size statistics from the frame headers.
+.TP
+.BR fastq\-encode ", " fqe
+Rewrite a 4\-line FASTQ file so that every sequence line contains only A, C,
+G, T and N, for FASTQ compressors that do not support other IUPAC codes.
+Sequence letters are uppercased first (lowercase acgtn stay as ACGTN) unless
+.B \-\-keep\-case
+is given.
+Every other byte is removed from the sequence line together with its quality
+character and recorded, without separators, in a tag appended to the header.
+.RS
+.PP
+.nf
+@<header> ~<entry><entry>...
+entry := <gap> group+
+group := [*<count>] <base> <qual>
+.fi
+.PP
+.I gap
+is the number of kept bases since the previous removed base (omitted when 0,
+which is only possible for a removed base at the start of the read),
+.I base
+the removed byte,
+.I qual
+its quality as one symbol, and
+.BI * count
+repeats an identical base and quality pair (used only when shorter).
+Consecutive removed bases share one gap; after a quality, a digit starts the
+next entry.
+In both slots @ is written as %t and % as %p; non\-printable bytes (and, in
+the base slot, digits and *) are written as %XX.
+The tag therefore never contains @ or whitespace.
+For example NNACRTGY with qualities ##FFAF:F becomes NNACTG / ##FFF: with tag
+.BR ~4RA2YF .
+Reads containing only A, C, G, T and N are copied unchanged.
+If an original header already ends in a well\-formed tag, an empty
+.B " ~"
+is appended so that decoding is exact.
+.RE
+.TP
+.BR fastq\-decode ", " fqd
+Remove the tags, insert the recorded bases and qualities at their original
+positions and restore the original FASTQ file byte for byte.
+.TP
+.BR fasta\-encode ", " fae
+Rewrite a FASTA file so that every sequence line contains only A, C, G, T
+and N.
+Sequence letters are uppercased (lowercase acgtn become ACGTN; with
+.B \-\-keep\-case
+their stretches are recorded as well), every other byte is removed and
+recorded, and the original line layout is recorded, all in a tag appended
+to the header:
+.RS
+.PP
+.nf
+><header> ~<layout>[~<removed>[~<lowercase>]]
+layout    := [r][n][e] ( w<width> | (<len><count>)* )
+removed   := [group+] (<gap> group+)*     group := [*<count>] <base>
+lowercase := [<len>] (<gap> <len>)*
+.fi
+.PP
+The layout is
+.BI w width
+for wrapped lines, empty for a single line, or an exact list of line lengths
+with counts written in letters a\-j (LF) or A\-J (CRLF); flags: r CRLF, n no
+final newline, e header at end of file.
+Gaps in both other sections count kept bases only, so the encoded sequence
+may be re\-wrapped or converted to CRLF by a compressor (CoLoRd joins each
+record into one line) and
+.B fasta\-decode
+still restores the original exactly.
+The lowercase section is only written with
+.BR \-\-keep\-case ;
+its lengths are written with the letters a\-j (meaning 0\-9).
+Escapes in the base slot: % as %p, > as %g, @ as %t; digits, *, ~ and
+non\-printable bytes as %XX.
+Example: >chr1 / ACGTacgtNNNNnnnnRYacgT / GGCCU\-* becomes
+.B ">chr1 ~w22~16RY8U\-%2A~4e4h"
+/ ACGTACGTNNNNNNNNACGTGG / CC.
+Records that are one LF\-terminated line of uppercase ACGTN are copied
+unchanged.
+.RE
+.TP
+.BR fasta\-decode ", " fad
+Remove the tags, restore removed bytes (and lowercase stretches recorded
+with
+.BR \-\-keep\-case )
+and rebuild the original line layout.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-input " " \fIFILE\fR
+Input file.
+.B \-
+or no input means standard input.
+A single positional argument may be used instead.
+.TP
+.BR \-o ", " \-\-output " " \fIPATH\fR
+Output file, or a directory (existing, or ending in /) in which a name is
+derived from the input file: reads.fq gives reads.fq.genz (compress),
+reads.fq.genz gives reads.fq (decompress), reads.fq gives reads.acgtn.fq
+(fastq\-encode, fasta\-encode) and back (fastq\-decode, fasta\-decode).
+Missing directories are created.
+.B \-
+or no output means standard output.
+Files are written under a temporary name and renamed on success; on failure
+or interruption (SIGINT, SIGTERM, SIGHUP) the temporary file is removed.
+.TP
+.BR \-\-alphabet " " \fBdna\fR|\fBrna\fR
+(compress, fastq\-encode, fasta\-encode) Which bases count as ordinary.
+.B dna
+(default): A, C, G, T and N stay in the sequence (fastq\-encode,
+fasta\-encode) and A, C, G, T are packed at 2 bits (compress).
+.BR rna :
+A, C, G, U and N, and A, C, G, U.
+Every other base, including U for dna and T for rna, goes to the tag or
+the exception list, so files of either kind restore exactly in either mode.
+The alphabet of a .genz file is recorded in its header; the decoders need no
+option.
+A warning is printed when the input looks like the other alphabet.
+.TP
+.BR \-\-fasta ", " \-\-fastq
+(compress) Treat the input as FASTA or FASTQ instead of detecting it.
+.TP
+.BR \-t ", " \-\-threads " " \fIN\fR
+Number of worker threads, 1\-1024. Default: number of online CPUs.
+A reader and a writer thread run in addition to the workers.
+.TP
+.BR \-b ", " \-\-block\-size " " \fISIZE\fR
+(compress only) Residues per block, with optional K, M or G suffix,
+64K\-256M. Default 4M.
+Peak memory is roughly (2 \(mu threads + 2) \(mu 1.4 \(mu SIZE.
+.TP
+.BR \-m ", " \-\-memory " " \fISIZE\fR
+(fasta\-encode, fasta\-decode) Approximate limit for data in flight, with
+K, M, G or T suffix.
+Default: a quarter of physical memory.
+A single record larger than the limit is still processed.
+.TP
+.BI \-\-tags " FILE"
+(fastq\-encode, fastq\-decode, fasta\-encode, fasta\-decode) Optional:
+keep the tags in FILE instead of the headers, which stay untouched.
+Without this option tags are written into the header lines.
+For compressors that limit header length, such as RENANO (about 256
+characters).
+FILE is a small text file: a
+.B #genz\-fastq\-tags 1
+or
+.B #genz\-fasta\-tags 1
+line, one
+.IB skip ~ tag
+line per tagged read or record, and a
+.BI "#records " N
+line that is checked when decoding.
+.TP
+.B \-\-keep\-case
+(fastq\-encode, fasta\-encode) Keep lowercase in sequences so that decoding
+is exact byte for byte.
+By default sequence letters are uppercased: lowercase acgtn become ACGTN and
+other lowercase letters are recorded in uppercase.
+.TP
+.B \-\-verify
+(fastq\-encode, fasta\-encode) Decode every chunk again and compare it with the input
+before writing it.
+.TP
+.BR \-f ", " \-\-force
+Overwrite an existing output file; allow compressed output to a terminal.
+.TP
+.BR \-v ", " \-\-verbose
+Print sizes, ratio, elapsed time, throughput and the CPU time used by the
+reader, worker and writer threads to standard error.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress warnings (and the success line of
+.BR test ).
+.TP
+.BR \-h ", " \-\-help
+Show help for the command.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH INTEGRITY
+Every block carries a CRC\-32 of its stored payload and a CRC\-32 of the
+original bytes it restores.
+The end record stores the total original size, residue, record and block
+counts.
+Corrupted, truncated or reordered data is reported and the command fails;
+no output file is left behind.
+.SH LIMITS
+A single header line may be at most 16 MiB.
+The original file size is unlimited.
+.SH ENVIRONMENT
+.TP
+.B GENZ_NO_SIMD
+If set, CPU\-specific code paths (PCLMULQDQ CRC\-32) are not used.
+Results are identical.
+.SH COMPATIBILITY
+Before it was renamed GenZ, the tool was called fazip.
+It reads .faz archives and tags files written by fazip, and honours the
+old environment variable FAZIP_NO_SIMD.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Runtime error: I/O failure, corrupt input, out of memory.
+.TP
+.B 2
+Usage error.
+.SH EXAMPLES
+.nf
+genz compress \-t 16 \-o GRCh38.genz GCF_000001405.40_GRCh38.p14_genomic.fna
+genz decompress \-o GRCh38.fna GRCh38.genz
+zcat genome.fna.gz | genz c > genome.genz
+genz d genome.genz | grep \-c '^>'
+genz test genome.genz && genz info genome.genz
+genz fqe \-\-verify \-t 16 \-o reads.acgt.fq reads.fq
+genz fqd \-o reads.fq reads.acgt.fq
+genz fae \-\-verify \-o genome.acgtn.fa genome.fa
+genz fad \-o genome.fa genome.acgtn.fa
+genz fqe \-\-tags reads.tags \-o reads.acgtn.fq reads.fq
+genz fqd \-\-tags reads.tags \-o reads.fq reads.acgtn.fq
+.fi
