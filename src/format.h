@@ -65,7 +65,7 @@
 /* Limits that keep every block's original size below 4 GiB. */
 #define GENZ_MIN_BLOCK      (64u * 1024)
 #define GENZ_MAX_BLOCK      (256u * 1024 * 1024)
-#define GENZ_DEFAULT_BLOCK  (4u * 1024 * 1024)
+#define GENZ_DEFAULT_BLOCK  (1u * 1024 * 1024)
 #define GENZ_MAX_HEADER     (16u * 1024 * 1024)      /* one header line */
 #define GENZ_EVENT_BYTES    (32u * 1024 * 1024)      /* cut block after this many event bytes */
 #define GENZ_MAX_EVENTS     (1u << 20)               /* cut block after this many event entries */

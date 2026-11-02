@@ -8,11 +8,16 @@
 #include "alphabet.h"
 #include "format.h"
 
+#define RES_STRIP (16u * 1024)
+#define CRC_STRIP (64u * 1024)
+
 /* per alphabet (ALPHA_DNA, ALPHA_RNA): the fourth base is T or U */
 static uint8_t CODE[2][256];             /* ACGTacgt -> 0..3, everything else -> 4 */
 static uint8_t QUAD[2][256][4];          /* packed byte -> 4 bases */
 static uint8_t UP4[2][256], LO4[2][256]; /* ACGT / acgt -> 0..3, anything else -> 0xFF */
 static const uint8_t BASES[2][4] = {{'A', 'C', 'G', 'T'}, {'A', 'C', 'G', 'U'}};
+
+size_t codec_crc_strip(void) { return CRC_STRIP; }
 
 void codec_init(void) {
     memset(CODE, 4, sizeof CODE);
@@ -215,8 +220,21 @@ static void unpack(uint8_t *dst, const uint8_t *P, size_t idx, size_t cnt, int a
 
 #define FAIL(msg) do { *why = (msg); return -1; } while (0)
 
-static int rebuild_2bit(const uint8_t *p, const uint8_t *end, size_t n, uint8_t *R, int alpha,
-                        const char **why) {
+typedef struct {
+    const uint8_t *P;
+    size_t bidx;
+    const uint8_t *exq, *end;
+    uint64_t exc_left;
+    uint64_t gap_left, len_left;
+    uint8_t ch;
+    const uint8_t *caseq;
+    uint64_t run_left;
+    uint64_t run_index;
+    int alpha;
+} rstream_t;
+
+static int rs_init(rstream_t *rs, const uint8_t *p, const uint8_t *end, size_t n, int alpha,
+                   const char **why) {
     uint64_t ncase, nexc, v = 0;
     /* case runs: validate and remember where they are */
     if (varint_read(&p, end, &ncase)) FAIL("truncated case table");
@@ -242,41 +260,64 @@ static int rebuild_2bit(const uint8_t *p, const uint8_t *end, size_t n, uint8_t 
         exc_len += len;
         if (covered > n) FAIL("exceptions exceed block length");
     }
-    const uint8_t *P = p;
     const size_t np = (size_t)(end - p);
     const size_t n_acgt = n - (size_t)exc_len;
     if ((n_acgt + 3) / 4 != np) FAIL("packed sequence has wrong length");
 
-    /* fill */
-    size_t pos = 0, bidx = 0;
-    const uint8_t *q = exc_p;
-    for (uint64_t i = 0; i < nexc; i++) {
-        uint64_t gap = 0, len = 0;
-        varint_read(&q, end, &gap); varint_read(&q, end, &len);
-        uint8_t ch = *q++;
-        unpack(R + pos, P, bidx, (size_t)gap, alpha);
-        pos += gap; bidx += gap;
-        memset(R + pos, ch, (size_t)len);
-        pos += len;
-    }
-    unpack(R + pos, P, bidx, n - pos, alpha);
-
-    /* restore lower case */
-    q = case_p;
-    pos = 0;
-    for (uint64_t i = 0; i < ncase; i++) {
-        varint_read(&q, end, &v);
-        if (i & 1) {
-            for (size_t j = pos; j < pos + v; j++)
-                if ((uint8_t)(R[j] - 'A') < 26) R[j] |= 0x20;
-        }
-        pos += v;
-    }
+    memset(rs, 0, sizeof *rs);
+    rs->P = p;
+    rs->exq = exc_p;
+    rs->end = end;
+    rs->exc_left = nexc;
+    rs->caseq = case_p;
+    rs->run_index = (uint64_t)-1;
+    rs->alpha = alpha;
     return 0;
 }
 
+static void rs_fill(rstream_t *rs, uint8_t *dst, size_t cnt) {
+    size_t done = 0;
+    while (done < cnt) {
+        size_t want = cnt - done, k;
+        if (rs->gap_left) {
+            k = rs->gap_left < want ? (size_t)rs->gap_left : want;
+            unpack(dst + done, rs->P, rs->bidx, k, rs->alpha);
+            rs->bidx += k; rs->gap_left -= k;
+        } else if (rs->len_left) {
+            k = rs->len_left < want ? (size_t)rs->len_left : want;
+            memset(dst + done, rs->ch, k);
+            rs->len_left -= k;
+        } else if (rs->exc_left) {
+            varint_read(&rs->exq, rs->end, &rs->gap_left);
+            varint_read(&rs->exq, rs->end, &rs->len_left);
+            rs->ch = *rs->exq++;
+            rs->exc_left--;
+            continue;
+        } else {
+            k = want;
+            unpack(dst + done, rs->P, rs->bidx, k, rs->alpha);
+            rs->bidx += k;
+        }
+        done += k;
+    }
+    size_t pos = 0;
+    while (pos < cnt) {
+        if (rs->run_left == 0) {
+            varint_read(&rs->caseq, rs->end, &rs->run_left);
+            rs->run_index++;
+            continue;
+        }
+        size_t k = rs->run_left < cnt - pos ? (size_t)rs->run_left : cnt - pos;
+        if (rs->run_index & 1)
+            for (size_t j = pos; j < pos + k; j++)
+                if ((uint8_t)(dst[j] - 'A') < 26) dst[j] |= 0x20;
+        rs->run_left -= k;
+        pos += k;
+    }
+}
+
 int decode_block(const uint8_t *payload, size_t plen, uint8_t mode, int alpha, uint32_t out_len,
-                 buf_t *out, codec_scratch_t *s, block_stats_t *st, const char **why) {
+                 buf_t *out, uint32_t *out_crc, codec_scratch_t *s, block_stats_t *st, const char **why) {
     const uint8_t *p = payload, *end = payload + plen;
     uint64_t n, nev;
     if (varint_read(&p, end, &n) || varint_read(&p, end, &nev)) FAIL("truncated block header");
@@ -310,23 +351,42 @@ int decode_block(const uint8_t *payload, size_t plen, uint8_t mode, int alpha, u
     if (bytes != out_len) FAIL("block length mismatch");
 
     /* residues */
-    const uint8_t *R;
+    const uint8_t *R = NULL;
+    rstream_t rs;
+    uint8_t *strip = NULL;
+    size_t strip_lo = 0, strip_hi = 0;
     if (mode == MODE_RAW) {
         if ((uint64_t)(end - p) != n) FAIL("raw block has wrong length");
         R = p;
     } else if (mode == MODE_2BIT) {
+        if (rs_init(&rs, p, end, (size_t)n, alpha, why)) return -1;
         s->a.len = 0;
-        if (buf_reserve(&s->a, n + 4)) FAIL("out of memory");
-        if (rebuild_2bit(p, end, (size_t)n, s->a.p, alpha, why)) return -1;
-        R = s->a.p;
+        if (buf_reserve(&s->a, RES_STRIP)) FAIL("out of memory");
+        strip = s->a.p;
     } else {
         FAIL("unknown block mode");
     }
+#define PUT_RES(cnt) do { \
+        size_t c_ = (size_t)(cnt); \
+        if (R) { memcpy(o, R + rp, c_); o += c_; rp += c_; } \
+        else while (c_) { \
+            if (rp == strip_hi) { \
+                size_t f_ = (size_t)n - rp < RES_STRIP ? (size_t)n - rp : RES_STRIP; \
+                rs_fill(&rs, strip, f_); strip_lo = rp; strip_hi = rp + f_; \
+            } \
+            size_t k_ = strip_hi - rp < c_ ? strip_hi - rp : c_; \
+            memcpy(o, strip + (rp - strip_lo), k_); o += k_; rp += k_; c_ -= k_; \
+        } \
+    } while (0)
 
     /* pass 2: replay events */
     out->len = 0;
     if (buf_reserve(out, out_len)) FAIL("out of memory");
-    uint8_t *o = out->p;
+    uint8_t *o = out->p, *cp = out->p;
+    uint32_t crc = 0;
+#define CRC_STRIP_FLUSH() do { \
+        if ((size_t)(o - cp) >= CRC_STRIP) { crc = crc32_update(crc, cp, (size_t)(o - cp)); cp = o; } \
+    } while (0)
     size_t rp = 0;
     p = ev_p;
     for (uint64_t i = 0; i < nev; i++) {
@@ -336,25 +396,31 @@ int decode_block(const uint8_t *payload, size_t plen, uint8_t mode, int alpha, u
         varint_read(&p, end, &delta);
         varint_read(&p, end, &x);
         if (kind & EV_HEADER) {
-            memcpy(o, R + rp, delta); o += delta; rp += delta;
+            PUT_RES(delta);
             memcpy(o, p, x); o += x; p += x;
             if (el == EOL_CRLF) *o++ = '\r';
             if (el) *o++ = '\n';
+            CRC_STRIP_FLUSH();
         } else if (el == EOL_LF) {
             for (uint64_t k = 0; k < x; k++) {
-                memcpy(o, R + rp, delta); o += delta; rp += delta;
+                PUT_RES(delta);
                 *o++ = '\n';
+                CRC_STRIP_FLUSH();
             }
         } else {
             for (uint64_t k = 0; k < x; k++) {
-                memcpy(o, R + rp, delta); o += delta; rp += delta;
+                PUT_RES(delta);
                 *o++ = '\r'; *o++ = '\n';
+                CRC_STRIP_FLUSH();
             }
         }
     }
-    memcpy(o, R + rp, n - rp);
-    o += n - rp;
+#undef CRC_STRIP_FLUSH
+    PUT_RES(n - rp);
+#undef PUT_RES
+    crc = crc32_update(crc, cp, (size_t)(o - cp));
     out->len = (size_t)(o - out->p);
+    *out_crc = crc;
     st->residues = n;
     st->records = records;
     return 0;

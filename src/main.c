@@ -4,12 +4,14 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -113,7 +115,7 @@ static void print_compress_help(FILE *f) {
 "                         so decompress needs no option.\n"
 "  -t, --threads N        worker threads, 1-%d (default: online CPUs)\n"
 "  -b, --block-size SIZE  residues (FASTA) or bytes (FASTQ) per block, with\n"
-"                         optional K/M/G suffix, 64K-256M (default: 4M).\n"
+"                         optional K/M/G suffix, 64K-256M (default: 1M).\n"
 "                         Larger blocks use more memory; smaller blocks give\n"
 "                         finer load balancing.  Memory use is about\n"
 "                         (2 x threads + 2) x 1.4 x SIZE bytes.\n"
@@ -510,12 +512,24 @@ typedef struct {
     buf_t payload;
     uint8_t mode;
     uint32_t out_crc;
+} cblock_t;
+
+typedef struct {
+    buf_t raw;
+    const uint8_t *data;
+    size_t dlen;
+    int mid_line;
+    int last;
+    cblock_t *blk;
+    size_t nblk, blkcap;
     uint64_t index;
 } cjob_t;
 
 typedef struct {
     int fd;
     const char *out_name;
+    const char *in_name;
+    uint32_t block_size;
     uint64_t blocks, orig_bytes, residues, records, written, raw_blocks;
     int alpha;
 } cstate_t;
@@ -533,48 +547,12 @@ static void scratch_free(void *p) {
     free(p);
 }
 
-static int compress_work(void *jp, void *ctx, void *user) {
-    const cstate_t *cs = user;
-    cjob_t *j = jp;
-    if (encode_block(&j->src, cs->alpha, &j->payload, &j->mode, &j->out_crc, ctx)) {
-        msg_error("block %llu: out of memory while encoding", (unsigned long long)j->index);
-        return -1;
-    }
-    return 0;
-}
-
-static int compress_write(void *jp, void *user) {
-    cjob_t *j = jp;
-    cstate_t *cs = user;
-    uint8_t h[GENZ_FRAME_HDR_LEN];
-    h[0] = FRAME_BLOCK;
-    h[1] = j->mode;
-    put_u16(h + 2, 0);
-    put_u32(h + 4, (uint32_t)j->payload.len);
-    put_u32(h + 8, crc32_update(0, j->payload.p, j->payload.len));
-    put_u32(h + 12, (uint32_t)j->src.out_len);
-    put_u32(h + 16, j->out_crc);
-    if (write_full(cs->fd, h, sizeof h) || write_full(cs->fd, j->payload.p, j->payload.len)) {
-        msg_error("cannot write %s: %s", cs->out_name, strerror(errno));
-        return -1;
-    }
-    cs->blocks++;
-    cs->orig_bytes += j->src.out_len;
-    cs->residues += j->src.res.len;
-    cs->records += j->src.records;
-    cs->written += sizeof h + j->payload.len;
-    cs->raw_blocks += j->mode == MODE_RAW;
-    return 0;
-}
-
-/* --- reader: turns the byte stream into blocks of residues + events --- */
-
 typedef struct {
-    pipeline_t *pl;
     cjob_t *job;
     uint32_t block_size;
-    uint64_t next_index;
-} creader_t;
+} cparse_t;
+
+static block_src_t *cur_src(cparse_t *p) { return &p->job->blk[p->job->nblk - 1].src; }
 
 static void src_reset(block_src_t *s) {
     s->res.len = 0;
@@ -585,32 +563,35 @@ static void src_reset(block_src_t *s) {
     s->last_ev_pos = 0;
 }
 
-static int next_block(creader_t *rd) {
-    if (rd->job) pl_submit(rd->pl);
-    rd->job = pl_acquire(rd->pl);
-    if (!rd->job) return -1;
-    src_reset(&rd->job->src);
-    rd->job->index = rd->next_index++;
-    if (buf_reserve(&rd->job->src.res, rd->block_size)) {
-        msg_error("out of memory");
-        return -1;
+static int next_block(cparse_t *p) {
+    cjob_t *j = p->job;
+    if (j->nblk == j->blkcap) {
+        size_t cap = j->blkcap ? j->blkcap * 2 : 2;
+        cblock_t *b = realloc(j->blk, cap * sizeof *b);
+        if (!b) { msg_error("out of memory"); return -1; }
+        memset(b + j->blkcap, 0, (cap - j->blkcap) * sizeof *b);
+        j->blk = b;
+        j->blkcap = cap;
     }
+    block_src_t *s = &j->blk[j->nblk++].src;
+    src_reset(s);
+    if (buf_reserve(&s->res, p->block_size)) { msg_error("out of memory"); return -1; }
     return 0;
 }
 
-static int add_residues(creader_t *rd, const uint8_t *p, size_t n) {
+static int add_residues(cparse_t *p, const uint8_t *q, size_t n) {
     while (n) {
-        block_src_t *s = &rd->job->src;
-        size_t space = rd->block_size - s->res.len;
+        block_src_t *s = cur_src(p);
+        size_t space = p->block_size - s->res.len;
         if (space == 0) {
-            if (next_block(rd)) return -1;
+            if (next_block(p)) return -1;
             continue;
         }
         size_t take = n < space ? n : space;
-        memcpy(s->res.p + s->res.len, p, take);
+        memcpy(s->res.p + s->res.len, q, take);
         s->res.len += take;
         s->out_len += take;
-        p += take;
+        q += take;
         n -= take;
     }
     return 0;
@@ -627,15 +608,15 @@ static event_t *new_event(block_src_t *s) {
     return &s->ev[s->nev++];
 }
 
-static int maybe_cut(creader_t *rd) {
-    block_src_t *s = &rd->job->src;
+static int maybe_cut(cparse_t *p) {
+    block_src_t *s = cur_src(p);
     if (s->nev >= GENZ_MAX_EVENTS || s->out_len - s->res.len >= GENZ_EVENT_BYTES)
-        return next_block(rd);
+        return next_block(p);
     return 0;
 }
 
-static int add_break(creader_t *rd, uint8_t eol) {
-    block_src_t *s = &rd->job->src;
+static int add_break(cparse_t *p, uint8_t eol) {
+    block_src_t *s = cur_src(p);
     uint32_t pos = (uint32_t)s->res.len;
     uint32_t delta = pos - s->last_ev_pos;
     event_t *last = s->nev ? &s->ev[s->nev - 1] : NULL;
@@ -648,12 +629,12 @@ static int add_break(creader_t *rd, uint8_t eol) {
     }
     s->last_ev_pos = pos;
     s->out_len += eol;
-    return maybe_cut(rd);
+    return maybe_cut(p);
 }
 
 /* The header line (starting at hdr offset hstart) is complete. */
-static int add_header(creader_t *rd, size_t hstart, uint8_t eol) {
-    block_src_t *s = &rd->job->src;
+static int add_header(cparse_t *p, size_t hstart, uint8_t eol) {
+    block_src_t *s = cur_src(p);
     event_t *e = new_event(s);
     if (!e) { msg_error("out of memory"); return -1; }
     uint32_t pos = (uint32_t)s->res.len;
@@ -665,86 +646,208 @@ static int add_header(creader_t *rd, size_t hstart, uint8_t eol) {
     s->last_ev_pos = pos;
     s->out_len += e->hlen + eol;
     s->records++;
-    return maybe_cut(rd);
+    return maybe_cut(p);
 }
 
-static int compress_read(src_t *src, const char *name, creader_t *rd) {
-    uint8_t *chunk = malloc(READ_CHUNK);
-    if (!chunk) { msg_error("out of memory"); return -1; }
-    int at_line_start = 1, in_header = 0, pending_cr = 0, rc = -1;
-    size_t hstart = 0;
+static int parse_chunk(cparse_t *p, const uint8_t *buf, size_t len, int mid_line, int last,
+                       const char *name) {
+    int at_line_start = !mid_line, in_header = 0;
+    size_t hstart = 0, i = 0;
+    while (i < len) {
+        if (at_line_start) {
+            at_line_start = 0;
+            if (buf[i] == '>') { in_header = 1; hstart = cur_src(p)->hdr.len; }
+        }
+        const uint8_t *nl = memchr(buf + i, '\n', len - i);
+        size_t end = nl ? (size_t)(nl - buf) : len;
+        if (in_header) {
+            block_src_t *s = cur_src(p);
+            if (end - i > GENZ_MAX_HEADER) {
+                msg_error("%s: header line longer than %u bytes", name, GENZ_MAX_HEADER);
+                return -1;
+            }
+            if (buf_put(&s->hdr, buf + i, end - i)) { msg_error("out of memory"); return -1; }
+            uint8_t eol = EOL_NONE;
+            if (nl) {
+                eol = EOL_LF;
+                if (s->hdr.len > hstart && s->hdr.p[s->hdr.len - 1] == '\r') { s->hdr.len--; eol = EOL_CRLF; }
+            } else if (!last) {
+                msg_error("internal error: header line split across chunks");
+                return -1;
+            }
+            in_header = 0;
+            at_line_start = 1;
+            if (add_header(p, hstart, eol)) return -1;
+        } else {
+            size_t seg_end = end;
+            int crlf = nl && seg_end > i && buf[seg_end - 1] == '\r';
+            if (crlf) seg_end--;
+            if (add_residues(p, buf + i, seg_end - i)) return -1;
+            if (nl) {
+                at_line_start = 1;
+                if (add_break(p, crlf ? EOL_CRLF : EOL_LF)) return -1;
+            }
+        }
+        i = nl ? end + 1 : len;
+    }
+    return 0;
+}
 
-    if (next_block(rd)) goto out;
-    for (;;) {
-        ssize_t got = src_read(src, chunk, READ_CHUNK);
+static int compress_work(void *jp, void *ctx, void *user) {
+    const cstate_t *cs = user;
+    cjob_t *j = jp;
+    cparse_t p = {.job = j, .block_size = cs->block_size};
+    j->nblk = 0;
+    if (next_block(&p) || parse_chunk(&p, j->data, j->dlen, j->mid_line, j->last, cs->in_name))
+        return -1;
+    block_src_t *s = cur_src(&p);
+    if (j->nblk > 1 && s->res.len == 0 && s->nev == 0) j->nblk--;
+    for (size_t k = 0; k < j->nblk; k++) {
+        cblock_t *b = &j->blk[k];
+        if (encode_block(&b->src, cs->alpha, &b->payload, &b->mode, &b->out_crc, ctx)) {
+            msg_error("chunk %llu: out of memory while encoding", (unsigned long long)j->index);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int compress_write(void *jp, void *user) {
+    cjob_t *j = jp;
+    cstate_t *cs = user;
+    for (size_t k = 0; k < j->nblk; k++) {
+        cblock_t *b = &j->blk[k];
+        uint8_t h[GENZ_FRAME_HDR_LEN];
+        h[0] = FRAME_BLOCK;
+        h[1] = b->mode;
+        put_u16(h + 2, 0);
+        put_u32(h + 4, (uint32_t)b->payload.len);
+        put_u32(h + 8, crc32_update(0, b->payload.p, b->payload.len));
+        put_u32(h + 12, (uint32_t)b->src.out_len);
+        put_u32(h + 16, b->out_crc);
+        if (write_full(cs->fd, h, sizeof h) || write_full(cs->fd, b->payload.p, b->payload.len)) {
+            msg_error("cannot write %s: %s", cs->out_name, strerror(errno));
+            return -1;
+        }
+        cs->blocks++;
+        cs->orig_bytes += b->src.out_len;
+        cs->residues += b->src.res.len;
+        cs->records += b->src.records;
+        cs->written += sizeof h + b->payload.len;
+        cs->raw_blocks += b->mode == MODE_RAW;
+    }
+    return 0;
+}
+
+static int compress_map(const uint8_t *base, size_t size, const char *name, pipeline_t *pl,
+                        uint32_t block_size) {
+    size_t pos = 0;
+    int mid_line = 0;
+    if (size && base[0] == '@')
+        msg_warn("%s looks like FASTQ; 'compress' stores it losslessly but 'fastq-encode' "
+                 "is meant for FASTQ", name);
+    for (uint64_t idx = 0; pos < size; idx++) {
+        cjob_t *j = pl_acquire(pl);
+        if (!j) return -1;
+        j->index = idx;
+        j->mid_line = mid_line;
+        j->last = 0;
+        size_t cut, target = pos + block_size;
+        if (target >= size) {
+            cut = size;
+            j->last = 1;
+        } else {
+            size_t k = target;
+            while (k > pos && base[k - 1] != '\n') k--;
+            if (k > pos) {
+                cut = k;
+            } else if (mid_line || base[pos] != '>') {
+                cut = target;
+                if (base[cut - 1] == '\r') cut--;
+            } else {
+                size_t lim = size - pos > (size_t)GENZ_MAX_HEADER + 2 ? (size_t)GENZ_MAX_HEADER + 2 : size - pos;
+                const uint8_t *nl = memchr(base + pos, '\n', lim);
+                if (nl) cut = (size_t)(nl - base) + 1;
+                else if (lim == size - pos) { cut = size; j->last = 1; }
+                else {
+                    msg_error("%s: header line longer than %u bytes", name, GENZ_MAX_HEADER);
+                    return -1;
+                }
+            }
+        }
+        j->data = base + pos;
+        j->dlen = cut - pos;
+        mid_line = base[cut - 1] != '\n';
+        pos = cut;
+        if (pos == size) j->last = 1;
+        pl_submit(pl);
+    }
+    return 0;
+}
+
+static int fill_raw(src_t *src, const char *name, buf_t *b, size_t want, int *eof) {
+    if (buf_reserve(b, want - (b->len < want ? b->len : want))) { msg_error("out of memory"); return -1; }
+    while (!*eof && b->len < want) {
+        ssize_t got = src_read(src, b->p + b->len, want - b->len);
         if (got < 0) {
             if (errno == EINTR) continue;
             msg_error("cannot read %s: %s", name, strerror(errno));
-            goto out;
+            return -1;
         }
-        if (got == 0) break;
-        if (rd->next_index == 1 && rd->job->src.res.len == 0 && rd->job->src.nev == 0 &&
-            at_line_start && chunk[0] == '@')
+        if (got == 0) *eof = 1;
+        b->len += (size_t)got;
+    }
+    return 0;
+}
+
+static int compress_read(src_t *src, const char *name, pipeline_t *pl, uint32_t block_size) {
+    buf_t carry = {0};
+    int eof = 0, mid_line = 0, rc = -1;
+    for (uint64_t idx = 0;; idx++) {
+        cjob_t *j = pl_acquire(pl);
+        if (!j) goto out;
+        j->raw.len = 0;
+        j->index = idx;
+        j->mid_line = mid_line;
+        j->last = 0;
+        if (carry.len && buf_put(&j->raw, carry.p, carry.len)) { msg_error("out of memory"); goto out; }
+        carry.len = 0;
+        if (fill_raw(src, name, &j->raw, block_size, &eof)) goto out;
+        if (idx == 0 && j->raw.len && j->raw.p[0] == '@')
             msg_warn("%s looks like FASTQ; 'compress' stores it losslessly but 'fastq-encode' "
                      "is meant for FASTQ", name);
-        size_t len = (size_t)got, i = 0;
-        while (i < len) {
-            if (at_line_start) {
-                at_line_start = 0;
-                if (chunk[i] == '>') { in_header = 1; hstart = rd->job->src.hdr.len; }
-            }
-            uint8_t *nl = memchr(chunk + i, '\n', len - i);
-            size_t end = nl ? (size_t)(nl - chunk) : len;
 
-            if (in_header) {
-                block_src_t *s = &rd->job->src;
-                if (s->hdr.len - hstart + (end - i) > GENZ_MAX_HEADER) {
-                    msg_error("%s: header line longer than %u bytes", name, GENZ_MAX_HEADER);
-                    goto out;
-                }
-                if (buf_put(&s->hdr, chunk + i, end - i)) { msg_error("out of memory"); goto out; }
-                if (nl) {
-                    uint8_t eol = EOL_LF;
-                    if (s->hdr.len > hstart && s->hdr.p[s->hdr.len - 1] == '\r') {
-                        s->hdr.len--;
-                        eol = EOL_CRLF;
-                    }
-                    in_header = 0;
-                    at_line_start = 1;
-                    if (add_header(rd, hstart, eol)) goto out;
-                }
-            } else {
-                int crlf = 0;
-                size_t seg_end = end;
-                if (pending_cr) {               /* '\r' was the last byte of the previous chunk */
-                    pending_cr = 0;
-                    if (nl && end == i) crlf = 1;
-                    else if (add_residues(rd, (const uint8_t *)"\r", 1)) goto out;
-                }
-                if (!crlf && seg_end > i && chunk[seg_end - 1] == '\r') {
-                    seg_end--;
-                    if (nl) crlf = 1; else pending_cr = 1;
-                }
-                if (add_residues(rd, chunk + i, seg_end - i)) goto out;
-                if (nl) {
-                    at_line_start = 1;
-                    if (add_break(rd, crlf ? EOL_CRLF : EOL_LF)) goto out;
-                }
+        size_t cut;
+        for (;;) {
+            if (eof) { cut = j->raw.len; j->last = 1; break; }
+            size_t k = j->raw.len;
+            while (k > 0 && j->raw.p[k - 1] != '\n') k--;
+            if (k > 0) { cut = k; break; }
+            if (j->mid_line || j->raw.p[0] != '>') {
+                cut = j->raw.len;
+                if (cut > 1 && j->raw.p[cut - 1] == '\r') cut--;
+                break;
             }
-            i = nl ? end + 1 : len;
+            if (j->raw.len > (size_t)GENZ_MAX_HEADER + 2) {
+                msg_error("%s: header line longer than %u bytes", name, GENZ_MAX_HEADER);
+                goto out;
+            }
+            if (fill_raw(src, name, &j->raw, j->raw.len + block_size, &eof)) goto out;
         }
-    }
-    /* end of input: close an unterminated last line */
-    if (in_header && add_header(rd, hstart, EOL_NONE)) goto out;
-    if (pending_cr && add_residues(rd, (const uint8_t *)"\r", 1)) goto out;
-    {
-        block_src_t *s = &rd->job->src;
-        if (s->res.len || s->nev) { pl_submit(rd->pl); }
-        rd->job = NULL;
+        if (cut < j->raw.len) {
+            if (buf_put(&carry, j->raw.p + cut, j->raw.len - cut)) { msg_error("out of memory"); goto out; }
+            j->raw.len = cut;
+        }
+        mid_line = cut > 0 && j->raw.p[cut - 1] != '\n';
+        if (j->raw.len == 0 && !carry.len) break;
+        j->data = j->raw.p;
+        j->dlen = j->raw.len;
+        pl_submit(pl);
+        if (j->last) break;
     }
     rc = 0;
 out:
-    free(chunk);
+    buf_free(&carry);
     return rc;
 }
 
@@ -832,10 +935,42 @@ static void check_alphabet(const src_t *src, int fastq, int alpha, const char *n
                  "tag/exceptions - use --alphabet dna", name);
 }
 
-static int cmd_compress(const opts_t *o) {
+static int job_slots(int threads) { return threads + 4; }
+
+static int usable_cpus(void) {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        int n = CPU_COUNT(&set);
+        if (n > 0) return n;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+}
+
+static int workers_for(int threads, uint64_t blocks, long k) {
+    int cpus = usable_cpus();
+    int cap = cpus - cpus / 6;
+    if (cap < 1) cap = 1;
+    if (threads > cap) threads = cap;
+    if (blocks == 0) return threads;
+    uint64_t w = (blocks + (uint64_t)k - 1) / (uint64_t)k;
+    if (w < 1) w = 1;
+    return w < (uint64_t)threads ? (int)w : threads;
+}
+
+static int cmd_compress(const opts_t *o_req) {
     double t0 = now_seconds();
+    opts_t o_eff = *o_req;
+    const opts_t *o = &o_eff;
     int in = input_open(o->input);
     if (in < 0) return 1;
+    {
+        struct stat st;
+        uint64_t blocks = 0;
+        if (fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+            blocks = ((uint64_t)st.st_size + o->block_size - 1) / o->block_size;
+        o_eff.threads = workers_for(o_req->threads, blocks, 16);
+    }
     src_t src = {.fd = in};
     int fastq = o->format == 2, detected = 0;
     if (detect_fastq(&src, in_name(o->input), &detected)) {
@@ -848,8 +983,9 @@ static int cmd_compress(const opts_t *o) {
     output_t out;
     if (output_open(&out, o->output, o->force, 1)) { free(src.pre); if (in) close(in); return 1; }
 
-    cstate_t cs = {.fd = out.fd, .out_name = out.path ? out.path : "(stdout)", .alpha = o->alpha};
-    int nslots = 2 * o->threads + 2;
+    cstate_t cs = {.fd = out.fd, .out_name = out.path ? out.path : "(stdout)", .alpha = o->alpha,
+                   .in_name = in_name(o->input), .block_size = o->block_size};
+    int nslots = job_slots(o->threads);
     cjob_t *jobs = NULL;
     void **ptrs = NULL;
     int ok = 0;
@@ -873,8 +1009,26 @@ static int cmd_compress(const opts_t *o) {
     pipeline_t *pl = pl_start(o->threads, nslots, ptrs, compress_work, scratch_new, scratch_free,
                               compress_write, &cs);
     if (!pl) goto done;
-    creader_t rd = {.pl = pl, .block_size = o->block_size};
-    int read_rc = compress_read(&src, in_name(o->input), &rd);
+    int read_rc;
+    {
+        struct stat st;
+        void *map = MAP_FAILED;
+        size_t msize = 0;
+        if (fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+            lseek(in, 0, SEEK_CUR) == (off_t)src.pre_len) {
+            msize = (size_t)st.st_size;
+            map = mmap(NULL, msize, PROT_READ, MAP_PRIVATE, in, 0);
+        }
+        if (map != MAP_FAILED) {
+            read_rc = compress_map(map, msize, in_name(o->input), pl, o->block_size);
+            if (read_rc) pl_fail(pl);
+            int frc = pl_finish(pl);
+            munmap(map, msize);
+            if (frc || read_rc) goto done;
+            goto footer;
+        }
+        read_rc = compress_read(&src, in_name(o->input), pl, o->block_size);
+    }
     if (read_rc) pl_fail(pl);
     if (pl_finish(pl) || read_rc) goto done;
 
@@ -904,10 +1058,14 @@ footer:;
 done:
     if (jobs) {
         for (int i = 0; i < nslots; i++) {
-            buf_free(&jobs[i].src.res);
-            buf_free(&jobs[i].src.hdr);
-            free(jobs[i].src.ev);
-            buf_free(&jobs[i].payload);
+            buf_free(&jobs[i].raw);
+            for (size_t k = 0; k < jobs[i].blkcap; k++) {
+                buf_free(&jobs[i].blk[k].src.res);
+                buf_free(&jobs[i].blk[k].src.hdr);
+                free(jobs[i].blk[k].src.ev);
+                buf_free(&jobs[i].blk[k].payload);
+            }
+            free(jobs[i].blk);
         }
     }
     free(jobs);
@@ -954,15 +1112,16 @@ static int decompress_work(void *jp, void *ctx, void *user) {
                   (unsigned long long)j->index);
         return -1;
     }
+    uint32_t crc = 0;
     int drc = ds->fastq
-        ? fqb_decode(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out,
+        ? fqb_decode(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, &crc,
                      &((wscratch_t *)ctx)->f, &j->st, &why)
-        : decode_block(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, ctx, &j->st, &why);
+        : decode_block(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, &crc, ctx, &j->st, &why);
     if (drc) {
         msg_error("block %llu: %s (file is corrupt)", (unsigned long long)j->index, why);
         return -1;
     }
-    if (crc32_update(0, j->out.p, j->out.len) != j->out_crc) {
+    if (crc != j->out_crc) {
         msg_error("block %llu: checksum mismatch in restored data", (unsigned long long)j->index);
         return -1;
     }
@@ -1072,11 +1231,24 @@ static int decompress_read(int fd, const char *name, pipeline_t *pl, footer_t *f
     }
 }
 
-static int cmd_decompress(const opts_t *o, int test_only) {
+static int cmd_decompress(const opts_t *o_req, int test_only) {
     double t0 = now_seconds();
+    opts_t o_eff = *o_req;
+    const opts_t *o = &o_eff;
     const char *name = in_name(o->input);
     int in = input_open(o->input);
     if (in < 0) return 1;
+    {
+        struct stat st;
+        uint8_t z[GENZ_END_PAYLOAD];
+        uint64_t blocks = 0;
+        if (fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > GENZ_END_PAYLOAD &&
+            pread(in, z, sizeof z, st.st_size - GENZ_END_PAYLOAD) == (ssize_t)sizeof z) {
+            blocks = get_u64(z + 24);
+            if (blocks > (uint64_t)st.st_size / GENZ_FRAME_HDR_LEN) blocks = 0;
+        }
+        o_eff.threads = workers_for(o_req->threads, blocks, 32);
+    }
     int fastq = 0, alpha = ALPHA_DNA;
     if (read_file_header(in, name, NULL, &fastq, &alpha)) { if (in) close(in); return 1; }
 
@@ -1085,7 +1257,7 @@ static int cmd_decompress(const opts_t *o, int test_only) {
 
     dstate_t ds = {.fd = test_only ? -1 : out.fd, .fastq = fastq, .alpha = alpha,
                    .out_name = out.path ? out.path : "(stdout)"};
-    int nslots = 2 * o->threads + 2;
+    int nslots = job_slots(o->threads);
     djob_t *jobs = NULL;
     void **ptrs = NULL;
     footer_t f = {0};
@@ -1529,7 +1701,7 @@ static int fqz_write(void *jp, void *user) {
 }
 
 static int compress_fastq(const opts_t *o, src_t *src, cstate_t *cs) {
-    int nslots = 2 * o->threads + 2, rc = -1;
+    int nslots = job_slots(o->threads), rc = -1;
     fqjob_t *jobs = NULL;
     void **ptrs = NULL;
     if (alloc_jobs(&ptrs, (void **)&jobs, sizeof(fqjob_t), nslots)) { msg_error("out of memory"); goto done; }
