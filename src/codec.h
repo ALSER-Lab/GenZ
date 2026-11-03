@@ -33,6 +33,7 @@ typedef struct {
 } block_stats_t;
 
 void codec_init(void);
+size_t codec_crc_strip(void);
 void codec_scratch_free(codec_scratch_t *s);
 
 /* Returns 0 on success, -1 on out-of-memory / internal inconsistency. */
@@ -43,6 +44,6 @@ int encode_block(const block_src_t *src, int alpha, buf_t *payload, uint8_t *mod
 /* Decodes into out (replacing its contents). Returns 0 on success or a
  * negative value with a static description in *why. */
 int decode_block(const uint8_t *payload, size_t plen, uint8_t mode, int alpha, uint32_t out_len,
-                 buf_t *out, codec_scratch_t *s, block_stats_t *st, const char **why);
+                 buf_t *out, uint32_t *out_crc, codec_scratch_t *s, block_stats_t *st, const char **why);
 
 #endif

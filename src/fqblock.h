@@ -53,6 +53,7 @@ int fqb_encode(const uint8_t *in, size_t n, int alpha, buf_t *payload, uint8_t *
                fqb_scratch_t *s, uint64_t *reads, uint64_t *bases);
 
 int fqb_decode(const uint8_t *p, size_t plen, uint8_t mode, int alpha, uint32_t out_len, buf_t *out,
+               uint32_t *out_crc,
                fqb_scratch_t *s, block_stats_t *st, const char **why);
 
 #endif

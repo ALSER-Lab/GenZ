@@ -4,11 +4,14 @@
 #include <string.h>
 
 #include "alphabet.h"
+#include "crc32.h"
 
 /* per alphabet (ALPHA_DNA, ALPHA_RNA): the fourth base is T or U */
 static uint8_t CODE4[2][256];        /* A C G T|U -> 0..3, anything else -> 0xFF */
 static uint8_t QUAD[2][256][4];
 static const uint8_t BASES[2][4] = {{'A', 'C', 'G', 'T'}, {'A', 'C', 'G', 'U'}};
+
+#define FQ_STRIP (16u * 1024)
 
 void fqb_init(void) {
     memset(CODE4, 0xFF, sizeof CODE4);
@@ -388,13 +391,57 @@ static void unpack(uint8_t *dst, const uint8_t *P, size_t idx, size_t cnt, int a
     }
 }
 
+typedef struct {
+    const uint8_t *P;
+    size_t bidx;
+    const uint8_t *exq, *end;
+    uint64_t exc_left, gap_left, len_left;
+    uint8_t eb, eq;
+    qrle_t qd;
+    int alpha;
+} fqstream_t;
+
+static int fq_fill(fqstream_t *fs, uint8_t *b, uint8_t *q, size_t cnt) {
+    size_t done = 0;
+    while (done < cnt) {
+        size_t want = cnt - done, k;
+        if (fs->gap_left) {
+            k = fs->gap_left < want ? (size_t)fs->gap_left : want;
+            unpack(b + done, fs->P, fs->bidx, k, fs->alpha);
+            if (qrle_take(&fs->qd, q + done, k)) return -1;
+            fs->bidx += k; fs->gap_left -= k;
+        } else if (fs->len_left) {
+            k = fs->len_left < want ? (size_t)fs->len_left : want;
+            memset(b + done, fs->eb, k);
+            memset(q + done, fs->eq, k);
+            fs->len_left -= k;
+        } else if (fs->exc_left) {
+            varint_read(&fs->exq, fs->end, &fs->gap_left);
+            varint_read(&fs->exq, fs->end, &fs->len_left);
+            fs->eb = fs->exq[0];
+            fs->eq = fs->exq[1];
+            fs->exq += 2;
+            fs->exc_left--;
+            continue;
+        } else {
+            k = want;
+            unpack(b + done, fs->P, fs->bidx, k, fs->alpha);
+            if (qrle_take(&fs->qd, q + done, k)) return -1;
+            fs->bidx += k;
+        }
+        done += k;
+    }
+    return 0;
+}
+
 int fqb_decode(const uint8_t *p, size_t plen, uint8_t mode, int alpha, uint32_t out_len, buf_t *out,
-               fqb_scratch_t *s, block_stats_t *st, const char **why) {
+               uint32_t *out_crc, fqb_scratch_t *s, block_stats_t *st, const char **why) {
     const uint8_t *end = p + plen;
     out->len = 0;
     if (mode == MODE_FQ_RAW) {
         if (plen != out_len) FAIL("stored block has wrong length");
         if (buf_put(out, p, plen)) FAIL("out of memory");
+        *out_crc = crc32_update(0, out->p, plen);
         uint64_t lines = 0;
         for (size_t i = 0; i < plen; i++) lines += p[i] == '\n';
         st->records = lines / 4;
@@ -444,36 +491,21 @@ int fqb_decode(const uint8_t *p, size_t plen, uint8_t mode, int alpha, uint32_t 
     const uint64_t kept = total - removed;
     if ((kept + 3) / 4 != (uint64_t)(end - P)) FAIL("packed bases have wrong length");
 
-    /* rebuild bases and qualities of the whole block */
     buf_t *B = &s->a, *Q = &s->b;
     B->len = Q->len = 0;
-    if (buf_reserve(B, (size_t)total + 1) || buf_reserve(Q, (size_t)total + 1)) FAIL("out of memory");
-    size_t pos = 0, bidx = 0;
-    const uint8_t *e = exc;
-    for (uint64_t i = 0; i < nexc; i++) {
-        uint64_t g = 0, c = 0;
-        varint_read(&e, end, &g);
-        varint_read(&e, end, &c);
-        uint8_t b = e[0], q = e[1];
-        e += 2;
-        unpack(B->p + pos, P, bidx, (size_t)g, alpha);
-        if (qrle_take(&qd, Q->p + pos, g)) FAIL("quality section too short");
-        pos += g; bidx += g;
-        memset(B->p + pos, b, (size_t)c);
-        memset(Q->p + pos, q, (size_t)c);
-        pos += c;
-    }
-    unpack(B->p + pos, P, bidx, (size_t)(total - pos), alpha);
-    if (qrle_take(&qd, Q->p + pos, total - pos)) FAIL("quality section too short");
-    if (qd.left || qd.p != qd.end) FAIL("quality section too long");
+    if (buf_reserve(B, FQ_STRIP) || buf_reserve(Q, FQ_STRIP)) FAIL("out of memory");
+    fqstream_t fs = {.P = P, .exq = exc, .end = end, .exc_left = nexc, .qd = qd, .alpha = alpha};
+    uint64_t rp = 0, strip_lo = 0, strip_hi = 0;
 
     /* emit the records */
     if (buf_reserve(out, out_len)) FAIL("out of memory");
     uint8_t *o = out->p, *oend = out->p + out_len;
+    uint8_t *cp = out->p;
+    uint32_t crc = 0;
+    const size_t strip = codec_crc_strip();
     const uint8_t *lp = lens, *mp = meta;
     tok_t toks[MAX_TOK];
     int ntok = 0;
-    size_t bp = 0;
     uint64_t run_left = 0, cur_len = 0;
 #define NEED(x) do { if ((size_t)(oend - o) < (size_t)(x)) FAIL("block length mismatch"); } while (0)
     for (uint64_t i = 0; i < nreads; i++) {
@@ -487,30 +519,42 @@ int fqb_decode(const uint8_t *p, size_t plen, uint8_t mode, int alpha, uint32_t 
         o += hl;
         ntok = tokenize(h, hl, toks);
         if (ntok < 0) ntok = 0;
-        NEED(1 + cur_len + 2);
+        const uint8_t *plus = NULL;
+        uint64_t pl = 0;
+        if (flags & 2) { plus = h; pl = hl; }
+        else if (!(flags & 1)) {
+            if (varint_read(&mp, meta_end, &pl) || pl > (uint64_t)(meta_end - mp)) FAIL("corrupt plus-line table");
+            plus = mp;
+            mp += pl;
+        }
+        NEED(1 + cur_len + 2 + pl + 1 + cur_len + 1);
         *o++ = '\n';
-        memcpy(o, B->p + bp, (size_t)cur_len);
+        uint8_t *seq = o, *qual = o + cur_len + 2 + pl + 1;
+        for (uint64_t done = 0; done < cur_len;) {
+            if (rp == strip_hi) {
+                uint64_t f = total - rp < FQ_STRIP ? total - rp : FQ_STRIP;
+                if (fq_fill(&fs, B->p, Q->p, (size_t)f)) FAIL("quality section too short");
+                strip_lo = rp; strip_hi = rp + f;
+            }
+            uint64_t k = strip_hi - rp < cur_len - done ? strip_hi - rp : cur_len - done;
+            memcpy(seq + done, B->p + (rp - strip_lo), (size_t)k);
+            memcpy(qual + done, Q->p + (rp - strip_lo), (size_t)k);
+            rp += k; done += k;
+        }
         o += cur_len;
         *o++ = '\n';
         *o++ = '+';
-        if (flags & 2) { NEED(hl); memcpy(o, h, hl); o += hl; }
-        else if (!(flags & 1)) {
-            uint64_t pl = 0;
-            if (varint_read(&mp, meta_end, &pl) || pl > (uint64_t)(meta_end - mp)) FAIL("corrupt plus-line table");
-            NEED(pl);
-            memcpy(o, mp, (size_t)pl);
-            mp += pl;
-            o += pl;
-        }
-        NEED(2 + cur_len);
+        if (pl) memcpy(o, plus, (size_t)pl);
+        o += pl;
         *o++ = '\n';
-        memcpy(o, Q->p + bp, (size_t)cur_len);
         o += cur_len;
         *o++ = '\n';
-        bp += (size_t)cur_len;
+        if ((size_t)(o - cp) >= strip) { crc = crc32_update(crc, cp, (size_t)(o - cp)); cp = o; }
     }
 #undef NEED
     if (o != oend || mp != meta_end) FAIL("block length mismatch");
+    if (fs.qd.left || fs.qd.p != fs.qd.end) FAIL("quality section too long");
+    *out_crc = crc32_update(crc, cp, (size_t)(o - cp));
     out->len = out_len;
     st->records = nreads;
     st->residues = total;
