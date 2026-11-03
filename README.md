@@ -1,77 +1,37 @@
 # GenZ
 
-**Fast, lossless compression for DNA and RNA sequence files.**
+GenZ is a fast, lossless, multithreaded compressor for DNA and RNA sequence files (FASTA and FASTQ).
+Every file is restored byte for byte, including soft-masked (lowercase) bases, IUPAC codes, gaps, headers, line widths and line endings.
 
----
+## Features
+  * Lossless: decompression reproduces the input exactly. Every block carries two CRC-32 checksums, so damaged or truncated archives are reported instead of producing wrong output.
+  * Fast and multithreaded: compression and decompression scale across all available CPU cores, and are many times faster than gzip.
+  * Smaller than gzip on genome assemblies and Illumina reads. FASTA bases are packed at 2 bits per base; FASTQ headers, qualities and bases are each coded separately.
+  * Full support for non-ACGT data: every IUPAC code (N R Y S W K M B D H V), gaps and any other byte are kept, where many tools drop or alter them.
+  * DNA or RNA alphabets (`--alphabet dna|rna`), recorded in the archive so decompression needs no options.
+  * ACGTN-only compatibility mode (`fastq-encode` / `fasta-encode`): moves every non-ACGTN base into a compact tag (in the header or a separate file), so that compressors that only accept A, C, G, T and N (e.g. Spring, RENANO, CoLoRd) can be used, then restores the original 
 
-## What GenZ does
+-----
 
-Sequencing produces enormous files. GenZ makes them smaller, quickly, without losing a single character.
+## Installation
 
-It works with the two most common sequence file types:
+GenZ is written in C11 and has no dependencies beyond a C compiler and `make`.
 
-* **FASTA**: genomes and reference sequences
-* **FASTQ**: raw sequencing reads, with their quality scores
-
-## Main features
-
-**🧬 Nothing is lost.**
-Every file comes back exactly as it was, character for character. Lowercase letters, line layout and unusual symbols are all preserved.
-
-**🔤 Full support for ambiguous bases.**
-Real sequence data contains more than A, C, G and T. GenZ handles every IUPAC code (N, R, Y, W, S and the rest), gaps and any other character, where many tools quietly drop or alter them.
-
-**⚡ Very fast.**
-GenZ compresses many times faster than gzip, and uses all the processor cores you give it.
-
-**📦 Smaller files for genomes and Illumina reads.**
-On genome files and Illumina-style reads, GenZ produces smaller files than gzip.
-
-**🤝 Makes your files work with other compressors.**
-Some popular compressors (such as Spring, RENANO and CoLoRd) only accept the letters A, C, G, T and N, and fail or silently change anything else. GenZ can tidy a file so these tools accept it, set the other characters aside, and put them back afterwards.
-
-**🧪 DNA or RNA.**
-Choose the alphabet that fits your data: DNA (A, C, G, T) or RNA (A, C, G, U).
-
-**🗂️ Your choice of where the extra information goes.**
-The characters GenZ sets aside can be stored inside the file itself (the default) or in a small separate file, for tools that are strict about the file's contents.
-
-**🛡️ Safe by design.**
-* GenZ checks its own work and reports any damage to a compressed file.
-* It never leaves a half-written file behind if something goes wrong.
-* It won't overwrite your files unless you ask it to.
-
-**📁 Easy to use.**
-Point GenZ at a file and a folder, and it names the output for you. It also works in pipelines with other command-line tools.
-
-## How it compares with gzip
-
-From tests on genome, Illumina and nanopore files:
-
-| | Genome file | Illumina reads | Nanopore reads |
-|---|---|---|---|
-| **Speed** | ✅ much faster | ✅ much faster | ✅ much faster |
-| **File size** | ✅ smaller | ✅ smaller | ❌ larger (being improved) |
-| **Gets the original back exactly** | ✅ | ✅ | ✅ |
-
-## Getting started
-
-```
-make                                                  # build GenZ
-genz compress reads.fq -o results/                    # creates results/reads.fq.genz
-genz decompress results/reads.fq.genz -o restored/   # restored/reads.fq, identical to the original
-genz help                                             # see everything GenZ can do
+```bash
+git clone https://github.com/ALSER-Lab/GenZ.git
+cd GenZ
+make
+./genz help
 ```
 
-## Help page
+Optionally, run the test suite with `make check`.
 
-Type `genz help` (or `genz --help`) to see this page:
+-----
+
+## Usage
 
 ```
-GenZ 1.0.0 - lossless, multithreaded FASTA/FASTQ compression
-
-Usage:
-  genz <command> [options] [FILE]
+genz <command> [options] [FILE]
 
 Commands:
   compress,   c     compress a FASTA or FASTQ file to .genz
@@ -86,8 +46,12 @@ Commands:
   fasta-decode, fad restore the original FASTA file
   help [COMMAND]    show help for a command
   version           print version information
+```
 
-Common options:
+Run `genz help <command>` for the full help of any command.
+
+### Common options
+```
   -i, --input FILE     input file ('-' or omitted: standard input)
   -o, --output PATH    output file, or a directory (existing or ending in
                        '/') where a name is derived from the input file;
@@ -98,77 +62,90 @@ Common options:
   -v, --verbose        report sizes, ratio and throughput on stderr
   -q, --quiet          suppress warnings
   -h, --help           show help
-
-Examples:
-  genz compress -t 16 -o GRCh38.genz GRCh38.fna
-  genz decompress -o GRCh38.fna GRCh38.genz
-  zcat genome.fna.gz | genz c > genome.genz
-  genz test genome.genz && echo intact
-  genz fqe --verify -o reads.acgtn.fq reads.fq  # then run any FASTQ compressor
-  genz fae --verify -o genome.acgtn.fa genome.fa # then run any FASTA compressor
-  genz fqe --tags reads.tags -o reads.acgtn.fq reads.fq   # headers untouched
-
-Decompression reproduces the input byte for byte: soft-masked (lowercase)
-bases, every IUPAC code (N R Y S W K M B D H V), gaps and any other byte,
-header lines, line width, blank lines and LF/CRLF endings are all kept.
-
-Run 'genz help <command>' for command-specific options.
 ```
 
-### Options for each command
+-----
 
-Type `genz help <command>` for the full help of one command. These are the options each command accepts.
+## Compression
 
-**Options that work with every command**
+```
+Usage: genz compress [options] [FILE]
 
-| Option | What it does |
-|---|---|
-| `-i FILE` | The file to read (you can also just put the file name at the end) |
-| `-o PATH` | Where to write the result: a file name or a folder. Without it, the result goes to the screen or the next program in a pipeline. |
-| `-t N` | How many processor cores to use (default: all of them) |
-| `-f` | Allow overwriting an existing file |
-| `-v` | Show sizes, speed and timing when finished |
-| `-q` | Hide warnings |
-| `-h` | Show help |
+  --fasta, --fastq       force the input type instead of detecting it
+  --alphabet dna|rna     which four bases are packed at 2 bits: A C G T
+                         (dna, default) or A C G U (rna); every other base
+                         is stored as an exception
+  -b, --block-size SIZE  residues (FASTA) or bytes (FASTQ) per block, with
+                         optional K/M/G suffix, 64K-256M (default: 1M)
+```
 
-**`compress`**: make a FASTA or FASTQ file smaller
+### Examples
+```bash
+# compress a genome with 16 threads
+genz compress -t 16 -o GRCh38.genz GRCh38.fna
 
-| Option | What it does |
-|---|---|
-| `--alphabet dna` / `rna` | Whether your data is DNA (A C G T, the default) or RNA (A C G U) |
-| `--fasta` / `--fastq` | Say what kind of file it is (normally detected automatically) |
-| `-b SIZE` | How much data each piece of work holds (default: 4M; rarely needs changing) |
+# compress reads into a directory (creates results/reads.fq.genz)
+genz compress reads.fq -o results/
 
-**`decompress`**: get the original file back
+# compress from a pipe
+zcat genome.fna.gz | genz c > genome.genz
+```
 
-No extra options needed. GenZ remembers everything it needs inside the compressed file.
+## Decompression
 
-**`test`**: check that a compressed file is undamaged, without writing anything
+`genz decompress` needs no options beyond input and output: the alphabet and file type are stored in the archive.
 
-**`info`**: show a summary of a compressed file (size, number of sequences, and so on)
+### Examples
+```bash
+genz decompress -o GRCh38.fna GRCh38.genz
+genz decompress results/reads.fq.genz -o restored/   # creates restored/reads.fq
 
-**`fastq-encode`** and **`fasta-encode`**: prepare a file for other compressors
+# check an archive without writing anything
+genz test GRCh38.genz && echo intact
 
-| Option | What it does |
-|---|---|
-| `--alphabet dna` / `rna` | Which letters stay in the sequence: A C G T N (default) or A C G U N |
-| `--tags FILE` | Keep the set-aside characters in a separate file instead of the file itself |
-| `--keep-case` | Keep lowercase letters exactly (by default they become uppercase) |
-| `--verify` | Double-check the result before writing it |
-| `-m SIZE` | `fasta-encode` only: limit how much memory is used, e.g. `2G` |
+# show sizes, record counts and ratio
+genz info GRCh38.genz
+```
 
-**`fastq-decode`** and **`fasta-decode`**: undo the preparation and get the original back
+-----
 
-| Option | What it does |
-|---|---|
-| `--tags FILE` | Needed only if you used `--tags` when encoding: the same file |
-| `-m SIZE` | `fasta-decode` only: limit how much memory is used |
+## ACGTN-only compatibility mode
 
-## Learn more
+```
+Usage: genz fastq-encode | fasta-encode [options] [FILE]
 
-* [FEATURES.md](FEATURES.md): the full description of every feature
-* `genz help <command>`: help for any command
+  --tags FILE          write the tags to FILE instead of the headers, which
+                       stay untouched (for compressors that limit header length)
+  --alphabet dna|rna   what stays in the sequence: A C G T N (dna, default)
+                       or A C G U N (rna)
+  --keep-case          keep lowercase exactly (by default sequence letters
+                       are uppercased)
+  --verify             decode every chunk again and compare it with the input
+                       before writing
+  -m, --memory SIZE    fasta-encode only: approximate memory limit, e.g. 2G
 
-## Authors
+Usage: genz fastq-decode | fasta-decode [options] [FILE]
 
-*Add the team members' names here.*
+  --tags FILE          read the tags from FILE (if --tags was used to encode)
+  -m, --memory SIZE    fasta-decode only: approximate memory limit
+```
+
+Without `--keep-case`, sequence letters are restored in uppercase; everything else is exact. Use `--keep-case` for a byte-for-byte round trip.
+
+### Examples
+```bash
+# FASTQ: encode, compress with any ACGTN-only tool, then restore
+genz fqe --keep-case --verify -o reads.acgtn.fq reads.fq
+genz fqd -o reads.restored.fq reads.acgtn.fq
+
+# FASTA, keeping the tags in a separate file so headers stay untouched
+genz fae --keep-case --tags genome.tags -o genome.acgtn.fa genome.fa
+genz fad --tags genome.tags -o genome.restored.fa genome.acgtn.fa
+```
+
+-----
+
+## More information
+  * [FEATURES.md](FEATURES.md): detailed description of every feature and the file format.
+  * `man doc/genz.1`: manual page.
+
