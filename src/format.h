@@ -13,7 +13,8 @@
  *       (files written before the GenZ name have 89 'F' 'A' 'Z' 0D 0A 1A 0A
  *       and are still read)
  *       u16 version (1 FASTA, 2 FASTQ), u16 flags (bit 0: FASTQ, bit 1: RNA
- *       alphabet, i.e. code 3 is U instead of T),
+ *       alphabet, i.e. code 3 is U instead of T; bit 2: no block checksums,
+ *       i.e. written without --checksum, payload_crc and out_crc are 0),
  *       u32 block_size (informational)
  *   FASTQ archives use the same frames and end record; their block payloads
  *   (modes 2 and 3) are described in fqblock.h.
@@ -47,6 +48,9 @@
 #define GENZ_VERSION_FASTQ  2      /* FASTQ archives (blocks from fqblock.c) */
 #define GENZ_FLAG_FASTQ     1      /* file header flags */
 #define GENZ_FLAG_RNA       2      /* bases packed as A C G U (else A C G T) */
+#define GENZ_FLAG_NO_CRC    4      /* block checksums not stored (written without --checksum);
+                                      their frame-header fields are 0.  The end record always
+                                      has its checksum. */
 #define GENZ_FILE_HDR_LEN   16
 #define GENZ_FRAME_HDR_LEN  20
 #define GENZ_END_PAYLOAD    32

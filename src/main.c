@@ -46,7 +46,7 @@ static void print_main_help(FILE *f) {
 "Commands:\n"
 "  compress,   c     compress a FASTA or FASTQ file to .genz\n"
 "  decompress, d     restore the original FASTA or FASTQ file\n"
-"  test,       t     decode a .genz file and verify every checksum\n"
+"  test,       t     decode a .genz file and verify it (checksums if stored)\n"
 "  info,       i     print summary statistics of a .genz file\n"
 "  fastq-encode, fqe move non-ACGTN bases and their qualities of a FASTQ\n"
 "                    file into the headers, for ACGTN-only FASTQ compressors\n"
@@ -109,6 +109,10 @@ static void print_compress_help(FILE *f) {
 "                         missing directories are created ('-' or omitted:\n"
 "                         standard output)\n"
 "      --fasta, --fastq   force the input type instead of detecting it\n"
+"      --checksum         store a CRC-32 checksum for every block, so that\n"
+"                         decompress and test detect any damage to the file\n"
+"                         (off by default: about 3-40%% slower, more on CPUs\n"
+"                         without CRC instructions)\n"
 "      --alphabet dna|rna which four bases are packed at 2 bits: A C G T\n"
 "                         (dna, default) or A C G U (rna); every other base\n"
 "                         is stored as an exception.  Recorded in the file,\n"
@@ -133,10 +137,11 @@ static void print_decompress_help(FILE *f) {
     fprintf(f,
 "Usage: genz decompress [options] [FILE]\n"
 "\n"
-"Restore the original FASTA file from a .genz archive.  Every block is\n"
-"checked against two CRC-32 checksums (stored payload and restored bytes),\n"
-"and the end-of-file record is checked against the totals, so corruption or\n"
-"truncation is reported instead of producing wrong output.\n"
+"Restore the original FASTA or FASTQ file from a .genz archive.  The file's\n"
+"structure and the end-of-file totals are always checked, so truncation is\n"
+"reported.  If the archive was compressed with --checksum, every block is\n"
+"also checked against two CRC-32 checksums (stored payload and restored\n"
+"bytes), so any corruption is reported instead of producing wrong output.\n"
 "\n"
 "Options:\n"
 "  -i, --input FILE       .genz input ('-' or omitted: standard input)\n"
@@ -154,8 +159,11 @@ static void print_test_help(FILE *f) {
     fprintf(f,
 "Usage: genz test [options] [FILE]\n"
 "\n"
-"Fully decode FILE without writing anything and verify all checksums and\n"
-"totals.  Exit status is 0 if the archive is intact, 1 otherwise.\n"
+"Fully decode FILE without writing anything and verify its structure and\n"
+"totals, and every block checksum if the archive has them (compressed with\n"
+"--checksum; 'genz info' shows whether it does).  Without checksums, damage\n"
+"inside the sequence data cannot be detected.  Exit status is 0 if the\n"
+"archive is intact, 1 otherwise.\n"
 "\n"
 "Options:\n"
 "  -i, --input FILE       .genz input ('-' or omitted: standard input)\n"
@@ -532,6 +540,7 @@ typedef struct {
     uint32_t block_size;
     uint64_t blocks, orig_bytes, residues, records, written, raw_blocks;
     int alpha;
+    int checksum;      /* compute and store block checksums */
 } cstate_t;
 
 /* Worker scratch for .genz blocks; FASTA code uses the first member. */
@@ -704,7 +713,8 @@ static int compress_work(void *jp, void *ctx, void *user) {
     if (j->nblk > 1 && s->res.len == 0 && s->nev == 0) j->nblk--;
     for (size_t k = 0; k < j->nblk; k++) {
         cblock_t *b = &j->blk[k];
-        if (encode_block(&b->src, cs->alpha, &b->payload, &b->mode, &b->out_crc, ctx)) {
+        b->out_crc = 0;
+        if (encode_block(&b->src, cs->alpha, &b->payload, &b->mode, cs->checksum ? &b->out_crc : NULL, ctx)) {
             msg_error("chunk %llu: out of memory while encoding", (unsigned long long)j->index);
             return -1;
         }
@@ -722,7 +732,7 @@ static int compress_write(void *jp, void *user) {
         h[1] = b->mode;
         put_u16(h + 2, 0);
         put_u32(h + 4, (uint32_t)b->payload.len);
-        put_u32(h + 8, crc32_update(0, b->payload.p, b->payload.len));
+        put_u32(h + 8, cs->checksum ? crc32_update(0, b->payload.p, b->payload.len) : 0);
         put_u32(h + 12, (uint32_t)b->src.out_len);
         put_u32(h + 16, b->out_crc);
         if (write_full(cs->fd, h, sizeof h) || write_full(cs->fd, b->payload.p, b->payload.len)) {
@@ -861,6 +871,7 @@ typedef struct {
     const char *tags;
     int keep_case;
     int format;        /* compress: 0 auto, 1 FASTA, 2 FASTQ */
+    int checksum;      /* compress: store block checksums (--checksum); off by default */
     int alpha;         /* ALPHA_DNA or ALPHA_RNA */
 } opts_t;
 
@@ -984,7 +995,7 @@ static int cmd_compress(const opts_t *o_req) {
     if (output_open(&out, o->output, o->force, 1)) { free(src.pre); if (in) close(in); return 1; }
 
     cstate_t cs = {.fd = out.fd, .out_name = out.path ? out.path : "(stdout)", .alpha = o->alpha,
-                   .in_name = in_name(o->input), .block_size = o->block_size};
+                   .in_name = in_name(o->input), .block_size = o->block_size, .checksum = o->checksum};
     int nslots = job_slots(o->threads);
     cjob_t *jobs = NULL;
     void **ptrs = NULL;
@@ -993,7 +1004,8 @@ static int cmd_compress(const opts_t *o_req) {
     uint8_t fh[GENZ_FILE_HDR_LEN];
     memcpy(fh, GENZ_MAGIC, GENZ_MAGIC_LEN);
     put_u16(fh + 8, fastq ? GENZ_VERSION_FASTQ : GENZ_VERSION);
-    put_u16(fh + 10, (uint16_t)((fastq ? GENZ_FLAG_FASTQ : 0) | (o->alpha == ALPHA_RNA ? GENZ_FLAG_RNA : 0)));
+    put_u16(fh + 10, (uint16_t)((fastq ? GENZ_FLAG_FASTQ : 0) | (o->alpha == ALPHA_RNA ? GENZ_FLAG_RNA : 0) |
+                                (o->checksum ? 0 : GENZ_FLAG_NO_CRC)));
     put_u32(fh + 12, o->block_size);
     if (write_full(out.fd, fh, sizeof fh)) {
         msg_error("cannot write %s: %s", cs.out_name, strerror(errno));
@@ -1099,6 +1111,7 @@ typedef struct {
     int fd;            /* -1 for test mode */
     int fastq;         /* archive holds FASTQ blocks */
     int alpha;         /* ALPHA_DNA / ALPHA_RNA, from the file header */
+    int checksums;     /* the archive stores block checksums: verify them */
     const char *out_name;
     uint64_t blocks, orig_bytes, residues, records;
 } dstate_t;
@@ -1107,21 +1120,21 @@ static int decompress_work(void *jp, void *ctx, void *user) {
     const dstate_t *ds = user;
     djob_t *j = jp;
     const char *why = NULL;
-    if (crc32_update(0, j->payload.p, j->payload.len) != j->payload_crc) {
+    if (ds->checksums && crc32_update(0, j->payload.p, j->payload.len) != j->payload_crc) {
         msg_error("block %llu: checksum mismatch in stored data (file is corrupt)",
                   (unsigned long long)j->index);
         return -1;
     }
-    uint32_t crc = 0;
+    uint32_t crc = 0, *crcp = ds->checksums ? &crc : NULL;   /* no CRC work without checksums */
     int drc = ds->fastq
-        ? fqb_decode(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, &crc,
+        ? fqb_decode(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, crcp,
                      &((wscratch_t *)ctx)->f, &j->st, &why)
-        : decode_block(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, &crc, ctx, &j->st, &why);
+        : decode_block(j->payload.p, j->payload.len, j->mode, ds->alpha, j->out_len, &j->out, crcp, ctx, &j->st, &why);
     if (drc) {
         msg_error("block %llu: %s (file is corrupt)", (unsigned long long)j->index, why);
         return -1;
     }
-    if (crc != j->out_crc) {
+    if (ds->checksums && crc != j->out_crc) {
         msg_error("block %llu: checksum mismatch in restored data", (unsigned long long)j->index);
         return -1;
     }
@@ -1142,7 +1155,8 @@ static int decompress_write(void *jp, void *user) {
     return 0;
 }
 
-static int read_file_header(int fd, const char *name, uint32_t *block_size, int *fastq, int *alpha) {
+static int read_file_header(int fd, const char *name, uint32_t *block_size, int *fastq, int *alpha,
+                            int *checksums) {
     uint8_t fh[GENZ_FILE_HDR_LEN];
     ssize_t r = read_full(fd, fh, sizeof fh);
     if (r < 0) { msg_error("cannot read %s: %s", name, strerror(errno)); return -1; }
@@ -1154,15 +1168,20 @@ static int read_file_header(int fd, const char *name, uint32_t *block_size, int 
     if (r != (ssize_t)sizeof fh) { msg_error("%s: truncated file header", name); return -1; }
     uint16_t ver = get_u16(fh + 8), flags = get_u16(fh + 10);
     int fq = (flags & GENZ_FLAG_FASTQ) != 0;
-    if ((ver != GENZ_VERSION && ver != GENZ_VERSION_FASTQ) || (flags & ~(GENZ_FLAG_FASTQ | GENZ_FLAG_RNA)) ||
-        fq != (ver == GENZ_VERSION_FASTQ)) {
+    if ((ver != GENZ_VERSION && ver != GENZ_VERSION_FASTQ) || fq != (ver == GENZ_VERSION_FASTQ)) {
         msg_error("%s: unsupported format version %u (this build reads versions %d and %d)", name, ver,
                   GENZ_VERSION, GENZ_VERSION_FASTQ);
+        return -1;
+    }
+    if (flags & ~(GENZ_FLAG_FASTQ | GENZ_FLAG_RNA | GENZ_FLAG_NO_CRC)) {
+        msg_error("%s uses features this build of GenZ does not know (header flags 0x%x); "
+                  "use a newer GenZ", name, flags);
         return -1;
     }
     if (block_size) *block_size = get_u32(fh + 12);
     if (fastq) *fastq = fq;
     if (alpha) *alpha = (flags & GENZ_FLAG_RNA) ? ALPHA_RNA : ALPHA_DNA;
+    if (checksums) *checksums = !(flags & GENZ_FLAG_NO_CRC);
     return 0;
 }
 
@@ -1250,12 +1269,13 @@ static int cmd_decompress(const opts_t *o_req, int test_only) {
         o_eff.threads = workers_for(o_req->threads, blocks, 32);
     }
     int fastq = 0, alpha = ALPHA_DNA;
-    if (read_file_header(in, name, NULL, &fastq, &alpha)) { if (in) close(in); return 1; }
+    int checksums = 1;
+    if (read_file_header(in, name, NULL, &fastq, &alpha, &checksums)) { if (in) close(in); return 1; }
 
     output_t out = {.fd = -1};
     if (!test_only && output_open(&out, o->output, o->force, 0)) { if (in) close(in); return 1; }
 
-    dstate_t ds = {.fd = test_only ? -1 : out.fd, .fastq = fastq, .alpha = alpha,
+    dstate_t ds = {.fd = test_only ? -1 : out.fd, .fastq = fastq, .alpha = alpha, .checksums = checksums,
                    .out_name = out.path ? out.path : "(stdout)"};
     int nslots = job_slots(o->threads);
     djob_t *jobs = NULL;
@@ -1288,7 +1308,10 @@ done:
     if (ok) {
         double secs = now_seconds() - t0;
         if (test_only) {
-            if (!g_quiet) fprintf(stderr, "%s: OK (%llu records, %llu residues)\n", name,
+            if (!g_quiet && !checksums)
+                fprintf(stderr, "%s: structure OK, but this archive has no checksums (compressed without "
+                        "--checksum), so damage inside the sequence data cannot be detected\n", name);
+            else if (!g_quiet) fprintf(stderr, "%s: OK (%llu records, %llu residues)\n", name,
                                   (unsigned long long)ds.records, (unsigned long long)ds.residues);
             print_stats("tested", ds.orig_bytes, ds.orig_bytes, ds.orig_bytes, secs, o->threads);
         } else {
@@ -1324,7 +1347,8 @@ static int cmd_info(const opts_t *o) {
     footer_t f = {0};
     int fastq = 0;
     int alpha = ALPHA_DNA;
-    if (read_file_header(in, name, &bs, &fastq, &alpha)) goto out;
+    int checksums = 1;
+    if (read_file_header(in, name, &bs, &fastq, &alpha, &checksums)) goto out;
     for (;;) {
         uint8_t h[GENZ_FRAME_HDR_LEN];
         int r = read_frame_header(in, name, h);
@@ -1352,6 +1376,7 @@ static int cmd_info(const opts_t *o) {
     format_size(b, sizeof b, comp);
     format_size(c, sizeof c, bs);
     printf("file:              %s\n", name);
+    printf("checksums:         %s\n", checksums ? "yes (every block)" : "no (compressed without --checksum)");
     printf("content:           %s, %s alphabet (A C G %c packed)\n", fastq ? "FASTQ" : "FASTA",
            alpha_name(alpha), alpha_t(alpha));
     printf("format version:    %d\n", fastq ? GENZ_VERSION_FASTQ : GENZ_VERSION);
@@ -1672,7 +1697,7 @@ static int fqz_work(void *jp, void *ctx, void *user) {
         msg_error("out of memory while encoding");
         return -1;
     }
-    j->out_crc = crc32_update(0, j->in.p, j->in.len);
+    j->out_crc = cs->checksum ? crc32_update(0, j->in.p, j->in.len) : 0;
     return 0;
 }
 
@@ -1684,7 +1709,7 @@ static int fqz_write(void *jp, void *user) {
     h[1] = j->mode;
     put_u16(h + 2, 0);
     put_u32(h + 4, (uint32_t)j->out.len);
-    put_u32(h + 8, crc32_update(0, j->out.p, j->out.len));
+    put_u32(h + 8, cs->checksum ? crc32_update(0, j->out.p, j->out.len) : 0);
     put_u32(h + 12, (uint32_t)j->in.len);
     put_u32(h + 16, j->out_crc);
     if (write_full(cs->fd, h, sizeof h) || write_full(cs->fd, j->out.p, j->out.len)) {
@@ -2254,6 +2279,7 @@ int main(int argc, char **argv) {
         {"fasta", no_argument, NULL, 1003},
         {"fastq", no_argument, NULL, 1004},
         {"alphabet", required_argument, NULL, 1005},
+        {"checksum", no_argument, NULL, 1006},
         {NULL, 0, NULL, 0},
     };
     optind = 2;
@@ -2290,6 +2316,14 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 o.keep_case = 1;
+                break;
+            case 1006:
+                if (cmd != CMD_COMPRESS) {
+                    msg_error("--checksum applies to 'compress' (decompress and test verify "
+                              "checksums automatically when the archive has them)");
+                    return 2;
+                }
+                o.checksum = 1;
                 break;
             case 1005:
                 if (cmd != CMD_COMPRESS && cmd != CMD_FQ_ENCODE && cmd != CMD_FA_ENCODE) {

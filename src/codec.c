@@ -95,7 +95,7 @@ int encode_block(const block_src_t *src, int alpha, buf_t *out, uint8_t *mode,
     const size_t n = src->res.len;
     buf_t *eb = &s->a, *cs = &s->b, *ex = &s->c, *pk = &s->d;
 
-    if (original_crc(src, out_crc)) return -1;
+    if (out_crc && original_crc(src, out_crc)) return -1;     /* only with --checksum */
     if (serialize_events(src, eb)) return -1;
 
     cs->len = ex->len = pk->len = 0;
@@ -385,7 +385,7 @@ int decode_block(const uint8_t *payload, size_t plen, uint8_t mode, int alpha, u
     uint8_t *o = out->p, *cp = out->p;
     uint32_t crc = 0;
 #define CRC_STRIP_FLUSH() do { \
-        if ((size_t)(o - cp) >= CRC_STRIP) { crc = crc32_update(crc, cp, (size_t)(o - cp)); cp = o; } \
+        if (out_crc && (size_t)(o - cp) >= CRC_STRIP) { crc = crc32_update(crc, cp, (size_t)(o - cp)); cp = o; } \
     } while (0)
     size_t rp = 0;
     p = ev_p;
@@ -418,9 +418,8 @@ int decode_block(const uint8_t *payload, size_t plen, uint8_t mode, int alpha, u
 #undef CRC_STRIP_FLUSH
     PUT_RES(n - rp);
 #undef PUT_RES
-    crc = crc32_update(crc, cp, (size_t)(o - cp));
     out->len = (size_t)(o - out->p);
-    *out_crc = crc;
+    if (out_crc) *out_crc = crc32_update(crc, cp, (size_t)(o - cp));
     st->residues = n;
     st->records = records;
     return 0;

@@ -441,7 +441,7 @@ int fqb_decode(const uint8_t *p, size_t plen, uint8_t mode, int alpha, uint32_t 
     if (mode == MODE_FQ_RAW) {
         if (plen != out_len) FAIL("stored block has wrong length");
         if (buf_put(out, p, plen)) FAIL("out of memory");
-        *out_crc = crc32_update(0, out->p, plen);
+        if (out_crc) *out_crc = crc32_update(0, out->p, plen);
         uint64_t lines = 0;
         for (size_t i = 0; i < plen; i++) lines += p[i] == '\n';
         st->records = lines / 4;
@@ -549,12 +549,12 @@ int fqb_decode(const uint8_t *p, size_t plen, uint8_t mode, int alpha, uint32_t 
         *o++ = '\n';
         o += cur_len;
         *o++ = '\n';
-        if ((size_t)(o - cp) >= strip) { crc = crc32_update(crc, cp, (size_t)(o - cp)); cp = o; }
+        if (out_crc && (size_t)(o - cp) >= strip) { crc = crc32_update(crc, cp, (size_t)(o - cp)); cp = o; }
     }
 #undef NEED
     if (o != oend || mp != meta_end) FAIL("block length mismatch");
     if (fs.qd.left || fs.qd.p != fs.qd.end) FAIL("quality section too long");
-    *out_crc = crc32_update(crc, cp, (size_t)(o - cp));
+    if (out_crc) *out_crc = crc32_update(crc, cp, (size_t)(o - cp));
     out->len = out_len;
     st->records = nreads;
     st->residues = total;
