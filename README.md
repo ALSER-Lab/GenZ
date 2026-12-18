@@ -1,6 +1,6 @@
 # GenZ: A Lossless Multithreaded Compressor for DNA and RNA Sequence Files
 
-GenZ is a command-line tool for lossless compression and decompression of FASTA and FASTQ files. Native `.genz` compression preserves the original input byte for byte, including headers, sequence characters, lowercase bases, IUPAC ambiguity codes, gaps, quality scores, line wrapping, and line endings.
+GenZ is a command-line tool for lossless compression and decompression of FASTA FASTQ, and FASTR files. Native `.genz` compression preserves the original input byte for byte, including headers, sequence characters, lowercase bases, IUPAC ambiguity codes, gaps, quality scores, line wrapping, and line endings.
 
 GenZ also provides **ACGTN-only compatibility transforms** for working with external sequence compressors that do not accept non-ACGTN characters. These transforms produce FASTA/FASTQ text, not `.genz` archives.
 
